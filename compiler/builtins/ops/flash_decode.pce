@@ -1,0 +1,36 @@
+@tile_payload
+def attn_step(acc: Tile[BM, BN, f32], m: Tile[BM, 1, f32], l: Tile[BM, 1, f32],
+              q: Tile[BM, BN, f32], key: Tile[BK, BN, f32], v: Tile[BK, BN, f32],
+              j: Tile[1, BK, f32]
+              ) -> (Tile[BM, BN, f32], Tile[BM, 1, f32], Tile[BM, 1, f32]):
+    scores = tile_dot(q, transpose(key)) * SCALE
+    masked = select(lt(j, dim_scalar(K)), scores, -inf)
+    row_m = tile_row_max(masked)
+    m_new = select(ge(m, row_m), m, row_m)
+    safe_m = select(ge(m_new, -1e37), m_new, 0.0)
+    alpha = exp(m - safe_m)
+    p = exp(masked - safe_m)
+    return (acc * alpha + tile_dot(p, v), m_new, l * alpha + tile_row_sum(p))
+
+@tile_payload
+def finish_o(acc: Tile[BM, BN, f32], l: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
+    return acc / l
+
+@tile_kernel
+def flash_decode(Q: Tensor[M, N, f32], Key: Tensor[K, N, f32], V: Tensor[K, N, f32],
+                 Y: Tensor[M, N, f32],
+                 BM: constexpr, BN: constexpr, BK: constexpr, SCALE: constexpr[f32]):
+    def block(b: Coord, m: Coord):
+        q = Q.view_slice((m, 0), (BM, BN))
+        acc, rm, rs = tile_reduce(
+            reduce_dim=K, step=BK,
+            init_val=(tile_full((BM, BN), 0.0, f32),
+                      tile_full((BM, 1), -inf, f32),
+                      tile_full((BM, 1), 0.0, f32)),
+            step_fn=lambda acc, rm, rs, k: attn_step(
+                acc, rm, rs, q, Key.view_slice((k, 0), (BK, BN)),
+                V.view_slice((k, 0), (BK, BN)), tile_coord(k, (1, BK))),
+            associative=True, commutative=True,
+        )
+        Y.batch_store((m, 0), finish_o(acc, rs))
+    tile_map(grid_shape=(B, M), tile_shape=(1, BM), fn=block)

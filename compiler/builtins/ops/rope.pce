@@ -1,0 +1,15 @@
+@tile_payload
+def rotate(x: Tile[BM, BN, f32], c: Tile[BM, BH, f32], s: Tile[BM, BH, f32]) -> Tile[BM, BN, f32]:
+    a = left_half(x)
+    b = right_half(x)
+    return concat(a * c - b * s, b * c + a * s)
+
+@tile_kernel
+def rope(X: Tensor[M, N, f32], Cos: Tensor[M, H, f32], Sin: Tensor[M, H, f32],
+         Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr, BH: constexpr):
+    def block(b: Coord, m: Coord):
+        x = X.view_slice((m, 0), (BM, BN))
+        c = Cos.slice((m, 0), (BM, BH))
+        s = Sin.slice((m, 0), (BM, BH))
+        Y.batch_store((m, 0), rotate(x, c, s))
+    tile_map(grid_shape=(B, M), tile_shape=(1, BM), fn=block)

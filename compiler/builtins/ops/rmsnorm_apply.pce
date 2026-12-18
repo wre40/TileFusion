@@ -1,0 +1,12 @@
+@tile_payload
+def apply_rms(x: Tile[BM, BN, f32], w: Tile[1, BN, f32], inv: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
+    return x * inv * w
+
+@tile_kernel
+def rmsnorm_apply(X: Tensor[M, N, f32], W: Tensor[1, N, f32], InvRMS: Tensor[M, 1, f32],
+                  Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        Y.store((m, n), apply_rms(X.slice((m, n), (BM, BN)),
+                                  W.slice((0, n), (1, BN)),
+                                  InvRMS.slice((m, 0), (BM, 1))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

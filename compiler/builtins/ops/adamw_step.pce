@@ -1,0 +1,28 @@
+@tile_payload
+def learning_rate() -> Tile[1, 1, f32]:
+    return LR
+
+@tile_payload
+def correction1() -> Tile[1, 1, f32]:
+    return CORRECTION1
+
+@tile_payload
+def correction2() -> Tile[1, 1, f32]:
+    return CORRECTION2
+
+@tile_kernel
+def adamw_step(P: Tensor[M, N, f32], G: Tensor[M, N, f32], M1: Tensor[M, N, f32], V: Tensor[M, N, f32],
+               Pout: Tensor[M, N, f32], Mout: Tensor[M, N, f32], Vout: Tensor[M, N, f32],
+               BM: constexpr, BN: constexpr, LR: constexpr[f32], EPS: constexpr[f32],
+               WEIGHT_DECAY: constexpr[f32], BETA1: constexpr[f32], BETA2: constexpr[f32],
+               ONE_MINUS_BETA1: constexpr[f32], ONE_MINUS_BETA2: constexpr[f32],
+               CORRECTION1: constexpr[f32], CORRECTION2: constexpr[f32]):
+    def block(m: Coord, n: Coord):
+        g = G.slice((m, n), (BM, BN))
+        a = mean(M1.slice((m, n), (BM, BN)), g)
+        b = moment(V.slice((m, n), (BM, BN)), g)
+        p = update(P.slice((m, n), (BM, BN)), a, b, learning_rate(), correction1(), correction2())
+        Pout.store((m, n), p)
+        Mout.store((m, n), a)
+        Vout.store((m, n), b)
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

@@ -1,0 +1,11 @@
+@tile_payload
+def step(p: Tile[BM, BN, f32], g: Tile[BM, BN, f32], lr: Tile[1, 1, f32]) -> Tile[BM, BN, f32]:
+    return p - g * lr
+
+@tile_kernel
+def sgd_step(P: Tensor[M, N, f32], G: Tensor[M, N, f32], Lr: Tensor[1, 1, f32],
+             Out: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        Out.store((m, n), step(P.slice((m, n), (BM, BN)), G.slice((m, n), (BM, BN)),
+                               Lr.slice((0, 0), (1, 1))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

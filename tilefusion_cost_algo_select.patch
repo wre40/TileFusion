@@ -1,0 +1,1181 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 701c637..169b308 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -60,7 +60,7 @@ if(TILEFUSION_BUILD_TESTS)
+   add_test(NAME tilefusion.compiler.opt_compute COMMAND tilefusion_opt_compute_test)
+ 
+   if(TILEFUSION_ENABLE_CPU_BACKEND)
+-    foreach(opt_test IN ITEMS opt_graph opt_fusion opt_fuzz)
++    foreach(opt_test IN ITEMS opt_graph opt_fusion opt_algo_select opt_fuzz)
+       add_executable(tilefusion_${opt_test}_test tests/compiler/${opt_test}.cpp)
+       target_link_libraries(tilefusion_${opt_test}_test PRIVATE tilefusion_host)
+       add_test(NAME tilefusion.compiler.${opt_test} COMMAND tilefusion_${opt_test}_test)
+diff --git a/compiler/CMakeLists.txt b/compiler/CMakeLists.txt
+index e1c15a1..379262d 100644
+--- a/compiler/CMakeLists.txt
++++ b/compiler/CMakeLists.txt
+@@ -28,10 +28,12 @@ target_sources(tilefusion_compiler
+     cost/model.cpp
+     builtins/builtins.cpp
+     builtins/conv_builtins.cpp
++    builtins/online_builtins.cpp
+     builtins/layout_builtins.cpp
+     plan/memory_plan.cpp
+     opt/graph/graph_simplify.cpp
+     opt/graph/view_fold.cpp
++    opt/tile/algo_select.cpp
+     opt/tile/payload_inline.cpp
+     opt/tile/l2_simplify.cpp
+     opt/tile/l1_simplify.cpp
+@@ -43,4 +45,5 @@ target_sources(tilefusion_compiler
+ 
+ # Include shared payloads in incremental builds even when the scanner skips #embed.
+ file(GLOB pce_templates CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/builtins/ops/*.pce")
+-set_property(SOURCE builtins/builtins.cpp builtins/conv_builtins.cpp APPEND PROPERTY OBJECT_DEPENDS ${pce_templates})
++set_property(SOURCE builtins/builtins.cpp builtins/conv_builtins.cpp builtins/online_builtins.cpp
++             APPEND PROPERTY OBJECT_DEPENDS ${pce_templates})
+diff --git a/compiler/builtins/builtins.cppm b/compiler/builtins/builtins.cppm
+index e4c5277..e090a23 100644
+--- a/compiler/builtins/builtins.cppm
++++ b/compiler/builtins/builtins.cppm
+@@ -33,6 +33,20 @@ struct Winograd3x3Symbolic {
+   ProblemShape untile_shape;
+ };
+ 
++// Two-stage streaming online decomposition for full-axis row ops:
++//   Stage 0 (reduce): streaming tile_reduce over K -> `stat_count` [M, 1] stats
++//   Stage 1 (apply):  tiled 2D [M, N] kernel consuming original inputs + stats
++struct OnlineDecomposition {
++  BuiltinLowering reduce;
++  CostProfile reduce_profile;
++  ProblemShape reduce_shape;
++  std::size_t reduce_input_count = 1;
++  std::size_t stat_count = 1;
++  BuiltinLowering apply;
++  CostProfile apply_profile;
++  ProblemShape apply_shape;
++};
++
+ // Pre-scheduled view kept for compatibility with standalone backend/cost tests.
+ struct Winograd3x3Plan {
+   std::size_t tiles;
+@@ -49,6 +63,9 @@ struct Winograd3x3Plan {
+ [[nodiscard]] BuiltinLowering builtin_symbolic(Op op, ProblemShape shape,
+                                                const OpParams& params = {});
+ 
++[[nodiscard]] std::optional<OnlineDecomposition> online_symbolic(Op op, ProblemShape shape,
++                                                                 const OpParams& params = {});
++
+ [[nodiscard]] ScheduledKernel schedule_and_specialize(const pce::SymbolicProgram& program,
+                                                       const pce::Options& base_options,
+                                                       ProblemShape shape,
+diff --git a/compiler/builtins/online_builtins.cpp b/compiler/builtins/online_builtins.cpp
+new file mode 100644
+index 0000000..c9d0c7a
+--- /dev/null
++++ b/compiler/builtins/online_builtins.cpp
+@@ -0,0 +1,124 @@
++module tilefusion.builtins;
++import std;
++
++namespace tilefusion {
++namespace {
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wc23-extensions"
++constexpr char col_binary_src[] = {
++#embed "ops/col_binary.pce" suffix(,)
++  '\0'
++};
++constexpr char row_lse_src[] = {
++#embed "ops/row_lse.pce" suffix(,)
++  '\0'
++};
++constexpr char row_dot_src[] = {
++#embed "ops/row_dot.pce" suffix(,)
++  '\0'
++};
++constexpr char row_rms_inv_src[] = {
++#embed "ops/row_rms_inv.pce" suffix(,)
++  '\0'
++};
++constexpr char row_moments_src[] = {
++#embed "ops/row_moments.pce" suffix(,)
++  '\0'
++};
++constexpr char softmax_bwd_apply_src[] = {
++#embed "ops/softmax_bwd_apply.pce" suffix(,)
++  '\0'
++};
++constexpr char rmsnorm_apply_src[] = {
++#embed "ops/rmsnorm_apply.pce" suffix(,)
++  '\0'
++};
++constexpr char layernorm_apply_src[] = {
++#embed "ops/layernorm_apply.pce" suffix(,)
++  '\0'
++};
++constexpr char layernorm_affine_apply_src[] = {
++#embed "ops/layernorm_affine_apply.pce" suffix(,)
++  '\0'
++};
++#pragma clang diagnostic pop
++
++struct CachedProg {
++  pce::SymbolicProgram program;
++  CostProfile profile;
++};
++
++CachedProg parse_cached(std::string_view src, std::string_view expr = {}) {
++  std::string text(src);
++  if (!expr.empty()) text.replace(text.find("$op"), 3, expr);
++  auto prog = pce::parse_template(text);
++  auto prof = analyze_pce(prog);
++  return {std::move(prog), std::move(prof)};
++}
++
++double norm_eps(const OpParams& params) {
++  const auto* custom = std::get_if<NormParams>(&params);
++  return custom ? custom->eps : NormParams{}.eps;
++}
++
++}  // namespace
++
++std::optional<OnlineDecomposition> online_symbolic(Op op, ProblemShape shape,
++                                                   const OpParams& params) {
++  static const CachedProg row_lse = parse_cached(row_lse_src);
++  static const CachedProg row_dot = parse_cached(row_dot_src);
++  static const CachedProg row_rms_inv = parse_cached(row_rms_inv_src);
++  static const CachedProg row_moments = parse_cached(row_moments_src);
++  static const CachedProg softmax_apply = parse_cached(col_binary_src, "exp(x - col)");
++  static const CachedProg log_softmax_apply = parse_cached(col_binary_src, "x - col");
++  static const CachedProg rms_no_affine_apply = parse_cached(col_binary_src, "x * col");
++  static const CachedProg softmax_bwd_apply = parse_cached(softmax_bwd_apply_src);
++  static const CachedProg rmsnorm_apply = parse_cached(rmsnorm_apply_src);
++  static const CachedProg layernorm_apply = parse_cached(layernorm_apply_src);
++  static const CachedProg layernorm_affine_apply = parse_cached(layernorm_affine_apply_src);
++
++  const ProblemShape reduce_shape{shape.m, 1, shape.n};
++  const ProblemShape apply_shape{shape.m, shape.n};
++
++  auto make = [&](const CachedProg& red, const CachedProg& app, std::size_t red_ins,
++                  std::size_t stats, pce::Options red_opts = {}) -> OnlineDecomposition {
++    return {
++        {red.program, std::move(red_opts)}, red.profile, reduce_shape, red_ins, stats,
++        {app.program, {}}, app.profile, apply_shape,
++    };
++  };
++
++  switch (op) {
++    case Op::softmax:
++      return make(row_lse, softmax_apply, 1, 1);
++    case Op::log_softmax:
++      return make(row_lse, log_softmax_apply, 1, 1);
++    case Op::softmax_bwd:
++      return make(row_dot, softmax_bwd_apply, 2, 1);
++    case Op::rmsnorm_no_affine: {
++      pce::Options opts;
++      opts.scalars = {{"EPS", norm_eps(params)}};
++      return make(row_rms_inv, rms_no_affine_apply, 1, 1, std::move(opts));
++    }
++    case Op::rmsnorm: {
++      pce::Options opts;
++      opts.scalars = {{"EPS", norm_eps(params)}};
++      return make(row_rms_inv, rmsnorm_apply, 1, 1, std::move(opts));
++    }
++    case Op::layernorm_no_affine: {
++      pce::Options opts;
++      opts.scalars = {{"EPS", norm_eps(params)}};
++      return make(row_moments, layernorm_apply, 1, 2, std::move(opts));
++    }
++    case Op::layernorm: {
++      pce::Options opts;
++      opts.scalars = {{"EPS", norm_eps(params)}};
++      return make(row_moments, layernorm_affine_apply, 1, 2, std::move(opts));
++    }
++    default:
++      return std::nullopt;
++  }
++}
++
++}  // namespace tilefusion
+diff --git a/compiler/builtins/ops/layernorm_affine_apply.pce b/compiler/builtins/ops/layernorm_affine_apply.pce
+new file mode 100644
+index 0000000..1f6a026
+--- /dev/null
++++ b/compiler/builtins/ops/layernorm_affine_apply.pce
+@@ -0,0 +1,16 @@
++@tile_payload
++def apply_ln_affine(x: Tile[BM, BN, f32], w: Tile[1, BN, f32], b: Tile[1, BN, f32],
++                    mean: Tile[BM, 1, f32], inv: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
++    return (x - mean) * inv * w + b
++
++@tile_kernel
++def layernorm_affine_apply(X: Tensor[M, N, f32], W: Tensor[1, N, f32], B: Tensor[1, N, f32],
++                           Mean: Tensor[M, 1, f32], InvStd: Tensor[M, 1, f32],
++                           Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
++    def block(m: Coord, n: Coord):
++        Y.store((m, n), apply_ln_affine(X.slice((m, n), (BM, BN)),
++                                        W.slice((0, n), (1, BN)),
++                                        B.slice((0, n), (1, BN)),
++                                        Mean.slice((m, 0), (BM, 1)),
++                                        InvStd.slice((m, 0), (BM, 1))))
++    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)
+diff --git a/compiler/builtins/ops/layernorm_apply.pce b/compiler/builtins/ops/layernorm_apply.pce
+new file mode 100644
+index 0000000..0996307
+--- /dev/null
++++ b/compiler/builtins/ops/layernorm_apply.pce
+@@ -0,0 +1,12 @@
++@tile_payload
++def apply_ln(x: Tile[BM, BN, f32], mean: Tile[BM, 1, f32], inv: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
++    return (x - mean) * inv
++
++@tile_kernel
++def layernorm_apply(X: Tensor[M, N, f32], Mean: Tensor[M, 1, f32], InvStd: Tensor[M, 1, f32],
++                    Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
++    def block(m: Coord, n: Coord):
++        Y.store((m, n), apply_ln(X.slice((m, n), (BM, BN)),
++                                 Mean.slice((m, 0), (BM, 1)),
++                                 InvStd.slice((m, 0), (BM, 1))))
++    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)
+diff --git a/compiler/builtins/ops/rmsnorm_apply.pce b/compiler/builtins/ops/rmsnorm_apply.pce
+new file mode 100644
+index 0000000..167acc0
+--- /dev/null
++++ b/compiler/builtins/ops/rmsnorm_apply.pce
+@@ -0,0 +1,12 @@
++@tile_payload
++def apply_rms(x: Tile[BM, BN, f32], w: Tile[1, BN, f32], inv: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
++    return x * inv * w
++
++@tile_kernel
++def rmsnorm_apply(X: Tensor[M, N, f32], W: Tensor[1, N, f32], InvRMS: Tensor[M, 1, f32],
++                  Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
++    def block(m: Coord, n: Coord):
++        Y.store((m, n), apply_rms(X.slice((m, n), (BM, BN)),
++                                  W.slice((0, n), (1, BN)),
++                                  InvRMS.slice((m, 0), (BM, 1))))
++    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)
+diff --git a/compiler/builtins/ops/row_dot.pce b/compiler/builtins/ops/row_dot.pce
+new file mode 100644
+index 0000000..1c2be47
+--- /dev/null
++++ b/compiler/builtins/ops/row_dot.pce
+@@ -0,0 +1,14 @@
++@tile_payload
++def dot_step(s: Tile[BM, 1, f32], a: Tile[BM, BK, f32], b: Tile[BM, BK, f32]) -> Tile[BM, 1, f32]:
++    return s + tile_row_sum(a * b)
++
++@tile_kernel
++def row_dot(A: Tensor[M, K, f32], B: Tensor[M, K, f32], Y: Tensor[M, 1, f32],
++            BM: constexpr, BK: constexpr):
++    def block(m: Coord):
++        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_zeros((BM, 1), f32),
++                        step_fn=lambda cur, k: dot_step(cur, A.slice((m, k), (BM, BK)),
++                                                        B.slice((m, k), (BM, BK))),
++                        associative=True, commutative=True)
++        Y.store((m, 0), s)
++    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)
+diff --git a/compiler/builtins/ops/row_lse.pce b/compiler/builtins/ops/row_lse.pce
+new file mode 100644
+index 0000000..7ddcfbe
+--- /dev/null
++++ b/compiler/builtins/ops/row_lse.pce
+@@ -0,0 +1,27 @@
++@tile_payload
++def lse_step(m: Tile[BM, 1, f32], l: Tile[BM, 1, f32], x: Tile[BM, BK, f32],
++             j: Tile[1, BK, f32]) -> (Tile[BM, 1, f32], Tile[BM, 1, f32]):
++    masked = select(lt(j, dim_scalar(K)), x, -inf)
++    row_m = tile_row_max(masked)
++    m_new = select(ge(m, row_m), m, row_m)
++    safe_m = select(ge(m_new, -1e37), m_new, 0.0)
++    alpha = exp(m - safe_m)
++    p = exp(masked - safe_m)
++    return (m_new, l * alpha + tile_row_sum(p))
++
++@tile_payload
++def finish_lse(m: Tile[BM, 1, f32], l: Tile[BM, 1, f32]) -> Tile[BM, 1, f32]:
++    return m + log(l)
++
++@tile_kernel
++def row_lse(X: Tensor[M, K, f32], LSE: Tensor[M, 1, f32], BM: constexpr, BK: constexpr):
++    def block(m: Coord):
++        rm, rs = tile_reduce(
++            reduce_dim=K, step=BK,
++            init_val=(tile_full((BM, 1), -inf, f32), tile_full((BM, 1), 0.0, f32)),
++            step_fn=lambda rm, rs, k: lse_step(rm, rs, X.slice((m, k), (BM, BK)),
++                                               tile_coord(k, (1, BK))),
++            associative=True, commutative=True,
++        )
++        LSE.store((m, 0), finish_lse(rm, rs))
++    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)
+diff --git a/compiler/builtins/ops/row_max.pce b/compiler/builtins/ops/row_max.pce
+index 960f8e9..7f85077 100644
+--- a/compiler/builtins/ops/row_max.pce
++++ b/compiler/builtins/ops/row_max.pce
+@@ -1,9 +1,15 @@
+ @tile_payload
+-def maximum_row(x: Tile[BM, BN, f32]) -> Tile[BM, 1, f32]:
+-    return tile_row_max(x)
++def max_step(cur: Tile[BM, 1, f32], x: Tile[BM, BK, f32], j: Tile[1, BK, f32]) -> Tile[BM, 1, f32]:
++    masked = select(lt(j, dim_scalar(K)), x, -inf)
++    row_m = tile_row_max(masked)
++    return select(ge(cur, row_m), cur, row_m)
+ 
+ @tile_kernel
+-def row_max(X: Tensor[M, N, f32], Y: Tensor[M, 1, f32], BM: constexpr, BN: constexpr):
++def row_max(X: Tensor[M, K, f32], Y: Tensor[M, 1, f32], BM: constexpr, BK: constexpr):
+     def block(m: Coord):
+-        Y.store((m, 0), maximum_row(X.slice((m, 0), (BM, BN))))
++        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_full((BM, 1), -inf, f32),
++                        step_fn=lambda cur, k: max_step(cur, X.slice((m, k), (BM, BK)),
++                                                        tile_coord(k, (1, BK))),
++                        associative=True, commutative=True)
++        Y.store((m, 0), s)
+     tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)
+diff --git a/compiler/builtins/ops/row_moments.pce b/compiler/builtins/ops/row_moments.pce
+new file mode 100644
+index 0000000..e3a3340
+--- /dev/null
++++ b/compiler/builtins/ops/row_moments.pce
+@@ -0,0 +1,37 @@
++@tile_payload
++def welford_step(cnt: Tile[BM, 1, f32], mean: Tile[BM, 1, f32], m2: Tile[BM, 1, f32],
++                 x: Tile[BM, BK, f32], j: Tile[1, BK, f32]
++                 ) -> (Tile[BM, 1, f32], Tile[BM, 1, f32], Tile[BM, 1, f32]):
++    valid = select(lt(j, dim_scalar(K)), 1.0, 0.0)
++    cnt_b = tile_row_sum(valid)
++    safe_b = select(ge(cnt_b, 1.0), cnt_b, 1.0)
++    mean_b = tile_row_sum(x) / safe_b
++    dx_b = select(lt(j, dim_scalar(K)), x - mean_b, 0.0)
++    m2_b = tile_row_sum(dx_b * dx_b)
++    cnt_new = cnt + cnt_b
++    safe_new = select(ge(cnt_new, 1.0), cnt_new, 1.0)
++    delta = mean_b - mean
++    mean_new = mean + delta * (cnt_b / safe_new)
++    m2_new = m2 + m2_b + delta * delta * (cnt * cnt_b / safe_new)
++    return (cnt_new, mean_new, m2_new)
++
++@tile_payload
++def finish_inv_std(m2: Tile[BM, 1, f32]) -> Tile[BM, 1, f32]:
++    return rsqrt(m2 / dim_scalar(K) + EPS)
++
++@tile_kernel
++def row_moments(X: Tensor[M, K, f32], Mean: Tensor[M, 1, f32], InvStd: Tensor[M, 1, f32],
++                BM: constexpr, BK: constexpr, EPS: constexpr[f32]):
++    def block(m: Coord):
++        cnt, mean, m2 = tile_reduce(
++            reduce_dim=K, step=BK,
++            init_val=(tile_full((BM, 1), 0.0, f32),
++                      tile_full((BM, 1), 0.0, f32),
++                      tile_full((BM, 1), 0.0, f32)),
++            step_fn=lambda cnt, mean, m2, k: welford_step(
++                cnt, mean, m2, X.slice((m, k), (BM, BK)), tile_coord(k, (1, BK))),
++            associative=True, commutative=True,
++        )
++        Mean.store((m, 0), mean)
++        InvStd.store((m, 0), finish_inv_std(m2))
++    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)
+diff --git a/compiler/builtins/ops/row_rms_inv.pce b/compiler/builtins/ops/row_rms_inv.pce
+new file mode 100644
+index 0000000..80668c4
+--- /dev/null
++++ b/compiler/builtins/ops/row_rms_inv.pce
+@@ -0,0 +1,17 @@
++@tile_payload
++def sq_step(s: Tile[BM, 1, f32], x: Tile[BM, BK, f32]) -> Tile[BM, 1, f32]:
++    return s + tile_row_sum(x * x)
++
++@tile_payload
++def finish_rms(s: Tile[BM, 1, f32]) -> Tile[BM, 1, f32]:
++    return rsqrt(s / dim_scalar(K) + EPS)
++
++@tile_kernel
++def row_rms_inv(X: Tensor[M, K, f32], InvRMS: Tensor[M, 1, f32],
++                BM: constexpr, BK: constexpr, EPS: constexpr[f32]):
++    def block(m: Coord):
++        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_zeros((BM, 1), f32),
++                        step_fn=lambda cur, k: sq_step(cur, X.slice((m, k), (BM, BK))),
++                        associative=True, commutative=True)
++        InvRMS.store((m, 0), finish_rms(s))
++    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)
+diff --git a/compiler/builtins/ops/softmax_bwd_apply.pce b/compiler/builtins/ops/softmax_bwd_apply.pce
+new file mode 100644
+index 0000000..2bc4b43
+--- /dev/null
++++ b/compiler/builtins/ops/softmax_bwd_apply.pce
+@@ -0,0 +1,12 @@
++@tile_payload
++def apply_bwd(p: Tile[BM, BN, f32], dy: Tile[BM, BN, f32], dot: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
++    return p * (dy - dot)
++
++@tile_kernel
++def softmax_bwd_apply(P: Tensor[M, N, f32], DY: Tensor[M, N, f32], Dot: Tensor[M, 1, f32],
++                      DX: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
++    def block(m: Coord, n: Coord):
++        DX.store((m, n), apply_bwd(P.slice((m, n), (BM, BN)),
++                                   DY.slice((m, n), (BM, BN)),
++                                   Dot.slice((m, 0), (BM, 1))))
++    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)
+diff --git a/compiler/cost/model.cpp b/compiler/cost/model.cpp
+index 2bc53cf..b1aa8b9 100644
+--- a/compiler/cost/model.cpp
++++ b/compiler/cost/model.cpp
+@@ -206,8 +206,8 @@ Decision evaluate(const CostProfile& prof, ProblemShape shape, const HardwarePro
+   return *result;
+ }
+ 
+-Decision select_schedule(const CostProfile& prof, ProblemShape d, const HardwareProfile& h,
+-                         DType storage) {
++std::optional<Decision> try_select_schedule(const CostProfile& prof, ProblemShape d,
++                                            const HardwareProfile& h, DType storage) {
+   validate(prof, d, h);
+   const bool gpu = h.target == HardwareTarget::cuda;
+   const bool contraction = prof.allow_l2_swizzle;
+@@ -262,6 +262,12 @@ Decision select_schedule(const CostProfile& prof, ProblemShape d, const Hardware
+       }
+     }
+   }
++  return best;
++}
++
++Decision select_schedule(const CostProfile& prof, ProblemShape d, const HardwareProfile& h,
++                         DType storage) {
++  auto best = try_select_schedule(prof, d, h, storage);
+   if (!best) throw std::invalid_argument("no feasible tiles for the supplied hardware profile");
+   return *best;
+ }
+diff --git a/compiler/cost/model.cppm b/compiler/cost/model.cppm
+index 7359b1d..4657c5a 100644
+--- a/compiler/cost/model.cppm
++++ b/compiler/cost/model.cppm
+@@ -99,6 +99,10 @@ struct Decision {
+ [[nodiscard]] Decision evaluate(const CostProfile& profile, ProblemShape shape,
+                                 const common::HardwareProfile& hw, ScheduleConfig candidate,
+                                 DType storage = DType::f32);
++[[nodiscard]] std::optional<Decision> try_select_schedule(const CostProfile& profile,
++                                                          ProblemShape shape,
++                                                          const common::HardwareProfile& hw,
++                                                          DType storage = DType::f32);
+ [[nodiscard]] Decision select_schedule(const CostProfile& profile, ProblemShape shape,
+                                        const common::HardwareProfile& hw,
+                                        DType storage = DType::f32);
+diff --git a/compiler/opt/opt.cppm b/compiler/opt/opt.cppm
+index f3bbfc9..7a1ed84 100644
+--- a/compiler/opt/opt.cppm
++++ b/compiler/opt/opt.cppm
+@@ -8,6 +8,7 @@ export namespace tilefusion {
+ 
+ struct PassFlags {
+   bool graph_simplify = true;  // G1-G2: Graph DCE, CSE, involution cancellation
++  bool algo_select = true;     // A0: Cost & hard-constraint algorithm selection (online / conv2d)
+   bool view_fold = true;       // G3: Transpose absorption into consumer SymbolicProgram
+   bool payload_inline = true;  // A1: Fold single-consumer L1 Call chains into one L2 SymPayload
+   bool l2_simplify = true;     // C1-C3: L2 constant/algebraic folding, CSE, DCE
+@@ -16,7 +17,7 @@ struct PassFlags {
+   bool shrink_arena = true;    // Recompute ArenaPlan offsets after eliminating intermediates
+ 
+   static constexpr PassFlags none() {
+-    return {false, false, false, false, false, false, false};
++    return {false, false, false, false, false, false, false, false};
+   }
+   static constexpr PassFlags all() { return {}; }
+ };
+@@ -24,6 +25,9 @@ struct PassFlags {
+ struct OptStats {
+   std::size_t graph_nodes_before = 0;
+   std::size_t graph_nodes_after = 0;
++  std::size_t online_decompositions = 0;
++  std::size_t conv_winograd_selected = 0;
++  std::size_t conv_im2col_selected = 0;
+   std::size_t transposes_absorbed = 0;
+   std::size_t payloads_inlined = 0;
+   std::size_t l2_ops_eliminated = 0;
+@@ -39,6 +43,8 @@ struct OptStats {
+   std::size_t arena_bytes_after = 0;
+ };
+ 
++enum class ConvAlgo : std::uint8_t { im2col, winograd_3x3 };
++
+ struct KernelNode {
+   std::size_t output = 0;          // Representative Graph value index (must refer to a Node)
+   std::size_t output_count = 1;
+@@ -62,6 +68,17 @@ struct KernelDAG {
+   std::vector<DType> value_dtypes;
+ };
+ 
++// Cost & hard-constraint algorithm selection (compiler/opt/tile/algo_select.cpp)
++[[nodiscard]] bool is_winograd_eligible(const Conv2dParams& params);
++
++[[nodiscard]] ConvAlgo select_conv_algo(const Conv2dParams& params, std::size_t cin,
++                                        std::size_t cout, const common::HardwareProfile& hw,
++                                        DType storage = DType::f32);
++
++[[nodiscard]] std::optional<OnlineDecomposition> select_online_decomposition(
++    Op op, ProblemShape shape, const OpParams& params, const common::HardwareProfile& hw,
++    DType storage = DType::f32);
++
+ // Graph-level passes (compiler/opt/graph/)
+ [[nodiscard]] Graph simplify_graph(const Graph& graph, OptStats* stats = nullptr);
+ bool fold_transposes(KernelDAG& dag, OptStats* stats = nullptr);
+diff --git a/compiler/opt/tile/algo_select.cpp b/compiler/opt/tile/algo_select.cpp
+new file mode 100644
+index 0000000..eded125
+--- /dev/null
++++ b/compiler/opt/tile/algo_select.cpp
+@@ -0,0 +1,69 @@
++module tilefusion.opt;
++import std;
++
++namespace tilefusion {
++namespace {
++
++std::optional<double> cost_of(const CostProfile& prof, ProblemShape shape,
++                              const common::HardwareProfile& hw, DType storage) {
++  auto d = try_select_schedule(prof, shape, hw, storage);
++  if (!d) return std::nullopt;
++  return d->estimate.total_s;
++}
++
++std::optional<double> winograd_total_cost(const Conv2dParams& params, std::size_t cin,
++                                          std::size_t cout, const common::HardwareProfile& hw,
++                                          DType storage) {
++  const auto wino = winograd_symbolic(params, cin, cout);
++  static const CostProfile input_prof = analyze_pce(wino.input.program);
++  static const CostProfile inv_prof = analyze_pce(wino.inverse.program);
++  static const CostProfile untile_prof = analyze_pce(wino.untile.program);
++
++  const auto c_filter = cost_of(builtin_profile(Op::gemm), wino.filter_shape, hw, storage);
++  const auto c_input = cost_of(input_prof, wino.input_shape, hw, storage);
++  const auto c_bmm = cost_of(builtin_profile(Op::bmm), wino.bmm_shape, hw, storage);
++  const auto c_inv = cost_of(inv_prof, wino.inverse_shape, hw, storage);
++  const auto c_untile = cost_of(untile_prof, wino.untile_shape, hw, storage);
++  if (!c_filter || !c_input || !c_bmm || !c_inv || !c_untile) return std::nullopt;
++  return *c_filter + *c_input + *c_bmm + *c_inv + *c_untile;
++}
++
++}  // namespace
++
++bool is_winograd_eligible(const Conv2dParams& p) {
++  return p.kh == 3 && p.kw == 3 && p.stride == 1 && p.groups == 1;
++}
++
++ConvAlgo select_conv_algo(const Conv2dParams& params, std::size_t cin, std::size_t cout,
++                          const common::HardwareProfile& hw, DType storage) {
++  if (!is_winograd_eligible(params)) return ConvAlgo::im2col;
++
++  const auto [oh, ow] = conv2d_output_hw(params);
++  const ProblemShape im2col_shape{
++      static_cast<std::size_t>(params.batch * oh * ow), cout, 9 * cin};
++  const auto c_im2col = cost_of(builtin_profile(Op::conv2d_im2col), im2col_shape, hw, storage);
++  const auto c_wino = winograd_total_cost(params, cin, cout, hw, storage);
++
++  if (!c_wino) return ConvAlgo::im2col;
++  if (!c_im2col) return ConvAlgo::winograd_3x3;
++  return (*c_wino < *c_im2col) ? ConvAlgo::winograd_3x3 : ConvAlgo::im2col;
++}
++
++std::optional<OnlineDecomposition> select_online_decomposition(
++    Op op, ProblemShape shape, const OpParams& params, const common::HardwareProfile& hw,
++    DType storage) {
++  auto decomp = online_symbolic(op, shape, params);
++  if (!decomp) return std::nullopt;
++
++  const auto c_direct = cost_of(builtin_profile(op), shape, hw, storage);
++  const auto c_reduce = cost_of(decomp->reduce_profile, decomp->reduce_shape, hw, storage);
++  const auto c_apply = cost_of(decomp->apply_profile, decomp->apply_shape, hw, storage);
++  if (!c_reduce || !c_apply) return std::nullopt;
++
++  // Pick online two-stage decomposition when full-axis violates hardware hard constraints
++  // (onchip_budget_bytes / reg_per_unit_bytes) or when the CostModel predicts lower latency.
++  if (!c_direct || (*c_reduce + *c_apply < *c_direct)) return decomp;
++  return std::nullopt;
++}
++
++}  // namespace tilefusion
+diff --git a/compiler/plan/program_plan.cpp b/compiler/plan/program_plan.cpp
+index e87cc62..fa0b909 100644
+--- a/compiler/plan/program_plan.cpp
++++ b/compiler/plan/program_plan.cpp
+@@ -46,7 +46,8 @@ ProblemShape problem(const Node& node, const ArenaPlan& arena, std::size_t outpu
+     const auto& b = arena.buffers[node.operands[1].index()].shape;
+     const auto taps = static_cast<std::size_t>(p.kh * p.kw);
+     switch (node.op) {
+-      case Op::conv2d_im2col: return {out[0], out[1], b[0]};
++      case Op::conv2d_im2col:
++      case Op::conv2d_winograd_3x3: return {out[0], out[1], b[0]};
+       case Op::conv2d_bwd_input: return {out[0], out[1], taps * a[1]};
+       case Op::conv2d_bwd_weight: return {out[0], out[1], b[0]};
+       case Op::conv2d_depthwise:
+@@ -55,7 +56,6 @@ ProblemShape problem(const Node& node, const ArenaPlan& arena, std::size_t outpu
+       default: break;
+     }
+   }
+-  if (node.op == Op::row_max) return {a[0], a[1]};
+   if (rule == ShapeRule::reduce_last || rule == ShapeRule::sum_rows) return {a[0], 1, a[1]};
+   return {a[0], a[1]};
+ }
+@@ -93,6 +93,78 @@ std::vector<std::size_t> output_indices(std::size_t first, std::size_t count) {
+   return ids;
+ }
+ 
++void emit_winograd(KernelDAG& dag, ArenaPlan& arena, std::vector<ConstantBuffer>& constants,
++                   std::vector<std::size_t>& constant_ids, std::size_t out_val, Op origin_op,
++                   DType dtype, const Conv2dParams& p, const std::vector<std::size_t>& ins,
++                   std::size_t out_buf) {
++  const auto cin = arena.buffers[ins[0]].shape[1];
++  const auto cout = arena.buffers[ins[1]].shape[1];
++  auto wino = winograd_symbolic(p, cin, cout);
++  const auto g_buf = append_constant(arena, constants, 16, 9, std::move(wino.g_matrix), dtype);
++  constant_ids.push_back(g_buf);
++  const auto u_buf = append_scratch(arena, 16, cin * cout, dtype);
++  const auto v_buf = append_scratch(arena, 16, wino.tiles * cin, dtype);
++  const auto m_buf = append_scratch(arena, 16 * wino.tiles, cout, dtype);
++  const auto t_buf = append_scratch(arena, 4, wino.tiles * cout, dtype);
++  dag.value_dtypes.resize(arena.buffers.size(), dtype);
++
++  auto push_stage = [&](BuiltinLowering lowered, ProblemShape shape,
++                        std::vector<std::size_t> s_in, std::vector<std::size_t> s_out,
++                        std::uint32_t stg) {
++    KernelNode kn;
++    kn.output = out_val;
++    kn.output_count = 1;
++    kn.origin_op = origin_op;
++    kn.storage = dtype;
++    kn.shape = shape;
++    kn.inputs = std::move(s_in);
++    kn.outputs = std::move(s_out);
++    kn.stage = stg;
++    kn.program = std::move(lowered.program);
++    kn.options = std::move(lowered.options);
++    dag.nodes.push_back(std::move(kn));
++  };
++  push_stage(std::move(wino.filter), wino.filter_shape, {g_buf, ins[1]}, {u_buf}, 0);
++  push_stage(std::move(wino.input), wino.input_shape, {ins[0]}, {v_buf}, 1);
++  push_stage(std::move(wino.bmm), wino.bmm_shape, {v_buf, u_buf}, {m_buf}, 2);
++  push_stage(std::move(wino.inverse), wino.inverse_shape, {m_buf}, {t_buf}, 3);
++  push_stage(std::move(wino.untile), wino.untile_shape, {t_buf}, {out_buf}, 4);
++}
++
++void emit_online(KernelDAG& dag, ArenaPlan& arena, std::size_t out_val, Op origin_op, DType dtype,
++                 OnlineDecomposition decomp, const std::vector<std::size_t>& ins,
++                 std::size_t out_buf) {
++  std::vector<std::size_t> stats;
++  stats.reserve(decomp.stat_count);
++  for (std::size_t s = 0; s < decomp.stat_count; ++s) {
++    stats.push_back(append_scratch(arena, decomp.reduce_shape.m, 1, dtype));
++  }
++  dag.value_dtypes.resize(arena.buffers.size(), dtype);
++
++  std::vector<std::size_t> red_in(ins.begin(), ins.begin() + decomp.reduce_input_count);
++  std::vector<std::size_t> app_in = ins;
++  app_in.insert(app_in.end(), stats.begin(), stats.end());
++
++  auto push_stage = [&](BuiltinLowering lowered, ProblemShape shape,
++                        std::vector<std::size_t> s_in, std::vector<std::size_t> s_out,
++                        std::uint32_t stg) {
++    KernelNode kn;
++    kn.output = out_val;
++    kn.output_count = 1;
++    kn.origin_op = origin_op;
++    kn.storage = dtype;
++    kn.shape = shape;
++    kn.inputs = std::move(s_in);
++    kn.outputs = std::move(s_out);
++    kn.stage = stg;
++    kn.program = std::move(lowered.program);
++    kn.options = std::move(lowered.options);
++    dag.nodes.push_back(std::move(kn));
++  };
++  push_stage(std::move(decomp.reduce), decomp.reduce_shape, std::move(red_in), std::move(stats), 0);
++  push_stage(std::move(decomp.apply), decomp.apply_shape, std::move(app_in), {out_buf}, 1);
++}
++
+ }  // namespace
+ 
+ CompiledPlan compile(Graph graph, const common::HardwareProfile& hardware, const Bindings& bindings,
+@@ -134,51 +206,53 @@ CompiledPlan compile(Graph graph, const common::HardwareProfile& hardware, const
+     if (value.type.dtype != DType::f32 && value.type.dtype != DType::f16)
+       throw std::invalid_argument("unsupported storage dtype for PCE lowering");
+ 
+-    if (node->op == Op::conv2d_winograd_3x3) {
++    const auto dtype = value.type.dtype;
++
++    if (node->op == Op::conv2d_winograd_3x3 || node->op == Op::conv2d_im2col) {
+       const auto& p = std::get<Conv2dParams>(node->params);
+       const auto cin = arena.buffers[ins[0]].shape[1];
+       const auto cout = arena.buffers[ins[1]].shape[1];
+-      const auto dtype = value.type.dtype;
+-      auto wino = winograd_symbolic(p, cin, cout);
+-      const auto g_buf = append_constant(arena, constants, 16, 9, std::move(wino.g_matrix), dtype);
+-      constant_ids.push_back(g_buf);
+-      const auto u_buf = append_scratch(arena, 16, cin * cout, dtype);
+-      const auto v_buf = append_scratch(arena, 16, wino.tiles * cin, dtype);
+-      const auto m_buf = append_scratch(arena, 16 * wino.tiles, cout, dtype);
+-      const auto t_buf = append_scratch(arena, 4, wino.tiles * cout, dtype);
+-      dag.value_dtypes.resize(arena.buffers.size(), dtype);
+-
+-      auto push_stage = [&](BuiltinLowering lowered, ProblemShape shape,
+-                            std::vector<std::size_t> s_in, std::vector<std::size_t> s_out,
+-                            std::uint32_t stg) {
+-        KernelNode kn;
+-        kn.output = i;
+-        kn.output_count = 1;
+-        kn.origin_op = node->op;
+-        kn.storage = dtype;
+-        kn.shape = shape;
+-        kn.inputs = std::move(s_in);
+-        kn.outputs = std::move(s_out);
+-        kn.stage = stg;
+-        kn.program = std::move(lowered.program);
+-        kn.options = std::move(lowered.options);
+-        dag.nodes.push_back(std::move(kn));
+-      };
+-      push_stage(std::move(wino.filter), wino.filter_shape, {g_buf, ins[1]}, {u_buf}, 0);
+-      push_stage(std::move(wino.input), wino.input_shape, {ins[0]}, {v_buf}, 1);
+-      push_stage(std::move(wino.bmm), wino.bmm_shape, {v_buf, u_buf}, {m_buf}, 2);
+-      push_stage(std::move(wino.inverse), wino.inverse_shape, {m_buf}, {t_buf}, 3);
+-      push_stage(std::move(wino.untile), wino.untile_shape, {t_buf}, {outs[0]}, 4);
++      const ConvAlgo algo = (flags.algo_select && is_winograd_eligible(p))
++                                ? select_conv_algo(p, cin, cout, hardware, dtype)
++                                : (node->op == Op::conv2d_winograd_3x3 ? ConvAlgo::winograd_3x3
++                                                                       : ConvAlgo::im2col);
++      if (algo == ConvAlgo::winograd_3x3) {
++        if (stats) ++stats->conv_winograd_selected;
++        emit_winograd(dag, arena, constants, constant_ids, i, node->op, dtype, p, ins, outs[0]);
++        continue;
++      }
++      if (stats && is_winograd_eligible(p)) ++stats->conv_im2col_selected;
++      const auto shape = problem(*node, arena, i);
++      auto lowered = builtin_symbolic(Op::conv2d_im2col, shape, node->params);
++      KernelNode kn;
++      kn.output = i;
++      kn.output_count = meta.outputs;
++      kn.origin_op = Op::conv2d_im2col;
++      kn.storage = dtype;
++      kn.shape = shape;
++      kn.inputs = std::move(ins);
++      kn.outputs = std::move(outs);
++      kn.program = std::move(lowered.program);
++      kn.options = std::move(lowered.options);
++      dag.nodes.push_back(std::move(kn));
+       continue;
+     }
+ 
+     const auto shape = problem(*node, arena, i);
++    if (flags.algo_select) {
++      if (auto decomp = select_online_decomposition(node->op, shape, node->params, hardware, dtype)) {
++        if (stats) ++stats->online_decompositions;
++        emit_online(dag, arena, i, node->op, dtype, std::move(*decomp), ins, outs[0]);
++        continue;
++      }
++    }
++
+     auto lowered = builtin_symbolic(node->op, shape, node->params);
+     KernelNode kn;
+     kn.output = i;
+     kn.output_count = meta.outputs;
+     kn.origin_op = node->op;
+-    kn.storage = value.type.dtype;
++    kn.storage = dtype;
+     kn.shape = shape;
+     kn.inputs = std::move(ins);
+     kn.outputs = std::move(outs);
+diff --git a/tests/compiler/conv2d.cpp b/tests/compiler/conv2d.cpp
+index b9d2d4d..2df0b1c 100644
+--- a/tests/compiler/conv2d.cpp
++++ b/tests/compiler/conv2d.cpp
+@@ -96,7 +96,9 @@ std::vector<float> run_op(Op op, Shape sa, Shape sb, std::span<const float> a,
+   auto xa = g.input("a", {DType::f32, std::move(sa)});
+   auto xb = g.input("b", {DType::f32, std::move(sb)});
+   auto y = g.emit(op, {xa, xb}, params);
+-  auto plan = compile(std::move(g).finish({y}), hw);
++  PassFlags flags = PassFlags::all();
++  flags.algo_select = false;
++  auto plan = compile(std::move(g).finish({y}), hw, {}, flags);
+   if (plan.steps.size() != expected_steps)
+     throw std::runtime_error(std::format("unexpected step count: {} vs {}",
+                                          plan.steps.size(), expected_steps));
+diff --git a/tests/compiler/cost.cpp b/tests/compiler/cost.cpp
+index b97eca1..4aa0d4e 100644
+--- a/tests/compiler/cost.cpp
++++ b/tests/compiler/cost.cpp
+@@ -82,7 +82,7 @@ int main() try {
+                      meta.rule == ShapeRule::attention_bwd || meta.rule == ShapeRule::bmm ||
+                      meta.op == Op::conv2d_im2col || meta.op == Op::conv2d_bwd_input ||
+                      meta.op == Op::conv2d_bwd_weight;
+-    const bool reduce = meta.op == Op::reduce_sum || meta.op == Op::sum_rows;
++    const bool reduce = meta.op == Op::reduce_sum || meta.op == Op::sum_rows || meta.op == Op::row_max;
+     const bool pool_reduce = meta.op == Op::avg_pool2d || meta.op == Op::avg_pool2d_bwd ||
+                              meta.op == Op::spatial_fold;
+     const auto rows = meta.op == Op::flash_decode ? 1u : 17u;
+diff --git a/tests/compiler/opt_algo_select.cpp b/tests/compiler/opt_algo_select.cpp
+new file mode 100644
+index 0000000..5c97e41
+--- /dev/null
++++ b/tests/compiler/opt_algo_select.cpp
+@@ -0,0 +1,347 @@
++#include <tilefusion/host/execution.hpp>
++import std;
++import tilefusion.plan;
++
++namespace {
++
++using namespace tilefusion;
++using namespace tilefusion::host;
++
++void check(bool cond, std::string_view msg) {
++  if (!cond) throw std::runtime_error(std::string(msg));
++}
++
++Storage make_buf(HostRuntime& rt, std::span<const float> data, DType dtype = DType::f32) {
++  if (dtype == DType::f32) {
++    auto s = rt.allocate(Device::cpu(), data.size() * sizeof(float));
++    std::memcpy(s.data(), data.data(), data.size() * sizeof(float));
++    return s;
++  }
++  auto s = rt.allocate(Device::cpu(), data.size() * sizeof(_Float16));
++  auto* dst = static_cast<_Float16*>(s.data());
++  for (std::size_t i = 0; i < data.size(); ++i) dst[i] = static_cast<_Float16>(data[i]);
++  return s;
++}
++
++std::vector<float> read_buf(const Storage& s, DType dtype = DType::f32) {
++  if (dtype == DType::f32) {
++    const auto n = s.size() / sizeof(float);
++    std::vector<float> out(n);
++    std::memcpy(out.data(), s.data(), s.size());
++    return out;
++  }
++  const auto n = s.size() / sizeof(_Float16);
++  std::vector<float> out(n);
++  const auto* src = static_cast<const _Float16*>(s.data());
++  for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<float>(src[i]);
++  return out;
++}
++
++void assert_near(std::string_view label, std::span<const float> actual,
++                 std::span<const double> ref, double tol) {
++  check(actual.size() == ref.size(), std::format("{}: size mismatch", label));
++  double max_err = 0.0;
++  for (std::size_t i = 0; i < actual.size(); ++i) {
++    const double err = std::abs(double(actual[i]) - ref[i]);
++    const double lim = tol * (1.0 + std::abs(ref[i]));
++    max_err = std::max(max_err, err);
++    if (!(err <= lim)) {
++      throw std::runtime_error(std::format("{}: mismatch at {}: got {} expected {} (err={})",
++                                           label, i, actual[i], ref[i], err));
++    }
++  }
++}
++
++void test_conv2d_cost_algo_selection(HostRuntime& rt) {
++  const auto cpu = rt.profile(Device::cpu());
++
++  // 1. Small 3x3 conv: CostModel must prefer 1-step im2col over 5-step Winograd.
++  {
++    const Conv2dParams p{.height = 6, .width = 6, .kh = 3, .kw = 3, .stride = 1, .padding = 1, .batch = 2};
++    constexpr std::size_t cin = 8, cout = 12;
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {p.batch * p.height * p.width, Extent(cin)}});
++    auto w = g.input("w", {DType::f32, {9 * Extent(cin), Extent(cout)}});
++    auto y = g.emit(Op::conv2d_winograd_3x3, {x, w}, p);
++    auto graph = std::move(g).finish({y});
++
++    OptStats stats;
++    const auto plan_auto = compile(graph, cpu, {}, PassFlags::all(), &stats);
++    PassFlags no_select = PassFlags::all();
++    no_select.algo_select = false;
++    const auto plan_wino = compile(graph, cpu, {}, no_select);
++
++    check(stats.conv_im2col_selected == 1 && stats.conv_winograd_selected == 0,
++          "small 3x3 conv must auto-select im2col");
++    check(plan_auto.steps.size() == 1, "im2col-selected conv should have 1 step");
++    check(plan_wino.steps.size() == 5, "explicit Winograd conv should have 5 steps");
++
++    std::vector<float> xv(static_cast<std::size_t>(p.batch * p.height * p.width) * cin);
++    std::vector<float> wv(9 * cin * cout);
++    for (std::size_t i = 0; i < xv.size(); ++i) xv[i] = float(std::sin(0.13 * i + 1));
++    for (std::size_t i = 0; i < wv.size(); ++i) wv[i] = float(std::cos(0.17 * i + 2));
++    std::array ins{make_buf(rt, xv), make_buf(rt, wv)};
++    const auto y_auto = read_buf(Executable(Device::cpu(), plan_auto).run(ins)[0]);
++    const auto y_wino = read_buf(Executable(Device::cpu(), plan_wino).run(ins)[0]);
++    std::vector<double> ref(y_wino.begin(), y_wino.end());
++    assert_near("conv2d small auto im2col vs winograd", y_auto, ref, 1e-4);
++  }
++
++  // 2. Compute-bound 3x3 conv: CostModel must auto-select Winograd on both CPU and GPU profiles.
++  {
++    const Conv2dParams p{.height = 28, .width = 28, .kh = 3, .kw = 3, .stride = 1, .padding = 1, .batch = 4};
++    constexpr std::size_t cin = 128, cout = 128;
++    check(select_conv_algo(p, cin, cout, cpu, DType::f32) == ConvAlgo::winograd_3x3,
++          "large compute-bound 3x3 conv on CPU must auto-select Winograd");
++
++    common::HardwareProfile gpu{.target = common::HardwareTarget::cuda, .num_units = 24,
++        .peak_dot_flops_s = 15e12, .peak_vec_flops_s = 15e12,
++        .mem_bw_bytes_s = 272e9, .launch_overhead_s = 5e-6, .llc_bytes = 24 << 20,
++        .llc_bw_bytes_s = 1.5e12, .onchip_per_unit_bytes = 99 << 10,
++        .onchip_budget_bytes = 99 << 10, .reg_per_unit_bytes = 256 << 10,
++        .max_blocks_per_unit = 4, .max_warps_per_unit = 48, .simd_vl = 32,
++        .dot_min_m = 16, .dot_min_n = 16, .dot_min_k = 16, .require_pow2 = true};
++    check(select_conv_algo({28, 28, 3, 3, 1, 1, 1, 4}, 512, 512, gpu, DType::f32) == ConvAlgo::winograd_3x3,
++          "high-channel compute-bound 3x3 conv on GPU (f32) must auto-select Winograd");
++    check(select_conv_algo({4, 4, 3, 3, 1, 1, 1, 1}, 4, 8, gpu, DType::f32) == ConvAlgo::im2col,
++          "tiny 3x3 conv on GPU must auto-select im2col");
++
++    // Compile-level check: Op::conv2d_im2col with eligible large 3x3 also upgrades to Winograd.
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {p.batch * p.height * p.width, Extent(cin)}});
++    auto w = g.input("w", {DType::f32, {9 * Extent(cin), Extent(cout)}});
++    auto y = g.emit(Op::conv2d_im2col, {x, w}, p);
++    OptStats stats;
++    const auto plan = compile(std::move(g).finish({y}), cpu, {}, PassFlags::all(), &stats);
++    check(stats.conv_winograd_selected == 1 && plan.steps.size() == 5,
++          "eligible large conv2d_im2col must upgrade to 5-stage Winograd");
++  }
++}
++
++void test_online_row_ops_and_row_max(HostRuntime& rt) {
++  auto hw = rt.profile(Device::cpu());
++
++  // 1. Small N: stays single-pass full-axis (0 online decompositions).
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {7, 19}});
++    auto y = g.emit(Op::softmax, {x});
++    OptStats stats;
++    const auto plan = compile(std::move(g).finish({y}), hw, {}, PassFlags::all(), &stats);
++    check(stats.online_decompositions == 0 && plan.steps.size() == 1,
++          "small-N softmax must stay single-pass full-axis");
++  }
++
++  // 2. Constrained onchip budget (99 KB, matching Ada SMEM) + non-pow2 large N = 10003:
++  //    Direct full-axis violates hard onchip constraint -> all 7 ops auto-decompose to 2-stage online.
++  auto tight_hw = hw;
++  tight_hw.onchip_budget_bytes = 99 * 1024;
++  constexpr std::size_t M = 5, N = 16387;
++  constexpr double eps = 1e-5;
++
++  std::vector<float> xv(M * N), dyv(M * N), wv(N), bv(N);
++  for (std::size_t r = 0; r < M; ++r) {
++    // Row 0: all negative values (tests -inf masking on tail padding).
++    // Row 1: large constant offset 1e4 (tests Chan's Welford numerical stability for layernorm).
++    for (std::size_t c = 0; c < N; ++c) {
++      const double base = std::sin(0.017 * (r * N + c) + 0.5);
++      xv[r * N + c] = float(r == 0 ? (-10.0 - std::abs(base)) : (r == 1 ? (1e3 + base) : base * 3.0));
++      dyv[r * N + c] = float(std::cos(0.013 * (r * N + c) + 1.1));
++    }
++  }
++  for (std::size_t c = 0; c < N; ++c) {
++    wv[c] = float(0.7 + 0.3 * std::sin(0.029 * c));
++    bv[c] = float(0.2 * std::cos(0.031 * c));
++  }
++
++  // Verify direct full-axis is indeed infeasible under tight_hw.
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    auto y = g.emit(Op::softmax, {x});
++    bool threw = false;
++    try {
++      (void)compile(std::move(g).finish({y}), tight_hw, {}, PassFlags::none());
++    } catch (const std::invalid_argument&) {
++      threw = true;
++    }
++    check(threw, "direct full-axis softmax at N=16387 under 99KB budget must be infeasible");
++  }
++
++  // Streaming row_max at N=16387 (1 step, never explodes).
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    auto y = g.emit(Op::row_max, {x});
++    const auto plan = compile(std::move(g).finish({y}), tight_hw);
++    check(plan.steps.size() == 1, "streaming row_max must be 1 step");
++    std::array ins{make_buf(rt, xv)};
++    const auto out = read_buf(Executable(Device::cpu(), plan).run(ins)[0]);
++    std::vector<double> ref(M, -std::numeric_limits<double>::infinity());
++    for (std::size_t r = 0; r < M; ++r)
++      for (std::size_t c = 0; c < N; ++c) ref[r] = std::max(ref[r], double(xv[r * N + c]));
++    assert_near("streaming row_max", out, ref, 1e-6);
++  }
++
++  auto run_online = [&](std::string_view name, Graph graph, std::span<const Storage> ins,
++                        std::span<const double> ref, double tol, DType dtype = DType::f32) {
++    OptStats stats;
++    const auto plan = compile(std::move(graph), tight_hw, {}, PassFlags::all(), &stats);
++    check(stats.online_decompositions == 1, std::format("{}: expected online decomposition", name));
++    check(plan.steps.size() == 2, std::format("{}: expected 2 steps (reduce + apply)", name));
++    const auto out = read_buf(Executable(Device::cpu(), plan).run(ins)[0], dtype);
++    assert_near(name, out, ref, tol);
++  };
++
++  // Compute double-precision references for all 7 ops.
++  std::vector<double> ref_sm(M * N), ref_lsm(M * N), ref_smbwd(M * N);
++  std::vector<double> ref_rms_na(M * N), ref_rms(M * N), ref_ln_na(M * N), ref_ln(M * N);
++  std::vector<float> pv(M * N);
++  for (std::size_t r = 0; r < M; ++r) {
++    double mx = -std::numeric_limits<double>::infinity();
++    for (std::size_t c = 0; c < N; ++c) mx = std::max(mx, double(xv[r * N + c]));
++    double sum_exp = 0.0;
++    for (std::size_t c = 0; c < N; ++c) sum_exp += std::exp(double(xv[r * N + c]) - mx);
++    const double lse = mx + std::log(sum_exp);
++    double p_dot_dy = 0.0;
++    for (std::size_t c = 0; c < N; ++c) {
++      ref_lsm[r * N + c] = double(xv[r * N + c]) - lse;
++      ref_sm[r * N + c] = std::exp(ref_lsm[r * N + c]);
++      pv[r * N + c] = float(ref_sm[r * N + c]);
++      p_dot_dy += double(pv[r * N + c]) * double(dyv[r * N + c]);
++    }
++    for (std::size_t c = 0; c < N; ++c) {
++      ref_smbwd[r * N + c] = double(pv[r * N + c]) * (double(dyv[r * N + c]) - p_dot_dy);
++    }
++
++    double sq = 0.0, mean = 0.0;
++    for (std::size_t c = 0; c < N; ++c) {
++      sq += double(xv[r * N + c]) * double(xv[r * N + c]);
++      mean += double(xv[r * N + c]);
++    }
++    mean /= double(N);
++    const double inv_rms = 1.0 / std::sqrt(sq / double(N) + eps);
++    double var = 0.0;
++    for (std::size_t c = 0; c < N; ++c) {
++      const double d = double(xv[r * N + c]) - mean;
++      var += d * d;
++    }
++    const double inv_std = 1.0 / std::sqrt(var / double(N) + eps);
++    for (std::size_t c = 0; c < N; ++c) {
++      ref_rms_na[r * N + c] = double(xv[r * N + c]) * inv_rms;
++      ref_rms[r * N + c] = ref_rms_na[r * N + c] * double(wv[c]);
++      ref_ln_na[r * N + c] = (double(xv[r * N + c]) - mean) * inv_std;
++      ref_ln[r * N + c] = ref_ln_na[r * N + c] * double(wv[c]) + double(bv[c]);
++    }
++  }
++
++  const auto sx = make_buf(rt, xv);
++  const auto sp = make_buf(rt, pv);
++  const auto sdy = make_buf(rt, dyv);
++  const auto sw = make_buf(rt, wv);
++  const auto sb = make_buf(rt, bv);
++
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    run_online("online softmax", std::move(g).finish({g.emit(Op::softmax, {x})}),
++               std::array<Storage, 1>{make_buf(rt, xv)}, ref_sm, 2e-5);
++  }
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    run_online("online log_softmax", std::move(g).finish({g.emit(Op::log_softmax, {x})}),
++               std::array<Storage, 1>{make_buf(rt, xv)}, ref_lsm, 1e-4);
++  }
++  {
++    GraphBuilder g;
++    auto p = g.input("p", {DType::f32, {Extent(M), Extent(N)}});
++    auto dy = g.input("dy", {DType::f32, {Extent(M), Extent(N)}});
++    run_online("online softmax_bwd", std::move(g).finish({g.emit(Op::softmax_bwd, {p, dy})}),
++               std::array<Storage, 2>{make_buf(rt, pv), make_buf(rt, dyv)}, ref_smbwd, 2e-5);
++  }
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    run_online("online rmsnorm_no_affine",
++               std::move(g).finish({g.emit(Op::rmsnorm_no_affine, {x}, NormParams{eps})}),
++               std::array<Storage, 1>{make_buf(rt, xv)}, ref_rms_na, 2e-5);
++  }
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    auto w = g.input("w", {DType::f32, {1, Extent(N)}});
++    run_online("online rmsnorm",
++               std::move(g).finish({g.emit(Op::rmsnorm, {x, w}, NormParams{eps})}),
++               std::array<Storage, 2>{make_buf(rt, xv), make_buf(rt, wv)}, ref_rms, 2e-5);
++  }
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    run_online("online layernorm_no_affine",
++               std::move(g).finish({g.emit(Op::layernorm_no_affine, {x}, NormParams{eps})}),
++               std::array<Storage, 1>{make_buf(rt, xv)}, ref_ln_na, 2e-4);
++  }
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    auto w = g.input("w", {DType::f32, {1, Extent(N)}});
++    auto b = g.input("b", {DType::f32, {1, Extent(N)}});
++    run_online("online layernorm",
++               std::move(g).finish({g.emit(Op::layernorm, {x, w, b}, NormParams{eps})}),
++               std::array<Storage, 3>{make_buf(rt, xv), make_buf(rt, wv), make_buf(rt, bv)},
++               ref_ln, 2e-4);
++  }
++
++  // 3. Stage-2 online apply auto-fuses with downstream pointwise op (3 -> 2 steps).
++  {
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f32, {Extent(M), Extent(N)}});
++    auto r = g.input("r", {DType::f32, {Extent(M), Extent(N)}});
++    auto y = g.emit(Op::add, {g.emit(Op::softmax, {x}), r});
++    OptStats stats;
++    const auto plan = compile(std::move(g).finish({y}), tight_hw, {}, PassFlags::all(), &stats);
++    check(stats.online_decompositions == 1 && stats.fusions_vertical >= 1 && plan.steps.size() == 2,
++          "online softmax stage-2 apply must fuse with downstream add");
++    std::array ins{make_buf(rt, xv), make_buf(rt, dyv)};
++    const auto out = read_buf(Executable(Device::cpu(), plan).run(ins)[0]);
++    std::vector<double> ref_add(M * N);
++    for (std::size_t i = 0; i < M * N; ++i) ref_add[i] = ref_sm[i] + double(dyv[i]);
++    assert_near("online softmax + fused add", out, ref_add, 2e-5);
++  }
++
++  // 4. f16 online softmax under tight budget (f16 io_b=2 fits N=16387 in 99KB, overflows at N=20003).
++  {
++    constexpr std::size_t NF16 = 20003;
++    std::vector<float> xf16(M * NF16);
++    for (std::size_t i = 0; i < M * NF16; ++i) xf16[i] = float(std::sin(0.019 * i));
++    GraphBuilder g;
++    auto x = g.input("x", {DType::f16, {Extent(M), Extent(NF16)}});
++    auto y = g.emit(Op::softmax, {x});
++    OptStats stats;
++    const auto plan = compile(std::move(g).finish({y}), tight_hw, {}, PassFlags::all(), &stats);
++    check(stats.online_decompositions == 1 && plan.steps.size() == 2,
++          "f16 online softmax at N=20003 under 99KB must decompose cleanly");
++    std::array ins{make_buf(rt, xf16, DType::f16)};
++    const auto out = read_buf(Executable(Device::cpu(), plan).run(ins)[0], DType::f16);
++    for (std::size_t r = 0; r < M; ++r) {
++      double s = 0.0;
++      for (std::size_t c = 0; c < NF16; ++c) s += out[r * NF16 + c];
++      check(std::abs(s - 1.0) < 2e-2, "f16 online softmax row sum must be ~1");
++    }
++  }
++  (void)sx; (void)sp; (void)sdy; (void)sw; (void)sb;
++}
++
++}  // namespace
++
++int main() try {
++  auto& rt = HostRuntime::instance();
++  test_conv2d_cost_algo_selection(rt);
++  test_online_row_ops_and_row_max(rt);
++  std::cout << "opt_algo_select passed\n";
++  return 0;
++} catch (const std::exception& e) {
++  std::cerr << e.what() << '\n';
++  return 1;
++}
+diff --git a/tests/compiler/opt_fusion.cpp b/tests/compiler/opt_fusion.cpp
+index 361c342..4872a26 100644
+--- a/tests/compiler/opt_fusion.cpp
++++ b/tests/compiler/opt_fusion.cpp
+@@ -205,7 +205,9 @@ void test_winograd_epilogue_fusion(HostRuntime& rt, DType dtype) {
+ 
+   OptStats stats;
+   const auto plan_ref = compile(graph, hw, {}, PassFlags::none());
+-  const auto plan_opt = compile(graph, hw, {}, PassFlags::all(), &stats);
++  PassFlags wino_flags = PassFlags::all();
++  wino_flags.algo_select = false;
++  const auto plan_opt = compile(graph, hw, {}, wino_flags, &stats);
+   check(plan_ref.steps.size() == 7, "unoptimized Winograd+bias+ReLU should have 7 steps");
+   check(plan_opt.steps.size() == 5, "Winograd untile + bias + ReLU must fuse into 1 step (5 total)");
+   check(stats.fusions_vertical >= 2, "expected vertical fusion on Winograd untile epilogue");

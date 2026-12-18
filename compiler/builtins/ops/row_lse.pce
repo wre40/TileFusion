@@ -1,0 +1,27 @@
+@tile_payload
+def lse_step(m: Tile[BM, 1, f32], l: Tile[BM, 1, f32], x: Tile[BM, BK, f32],
+             j: Tile[1, BK, f32]) -> (Tile[BM, 1, f32], Tile[BM, 1, f32]):
+    masked = select(lt(j, dim_scalar(K)), x, -inf)
+    row_m = tile_row_max(masked)
+    m_new = select(ge(m, row_m), m, row_m)
+    safe_m = select(ge(m_new, -1e37), m_new, 0.0)
+    alpha = exp(m - safe_m)
+    p = exp(masked - safe_m)
+    return (m_new, l * alpha + tile_row_sum(p))
+
+@tile_payload
+def finish_lse(m: Tile[BM, 1, f32], l: Tile[BM, 1, f32]) -> Tile[BM, 1, f32]:
+    return m + log(l)
+
+@tile_kernel
+def row_lse(X: Tensor[M, K, f32], LSE: Tensor[M, 1, f32], BM: constexpr, BK: constexpr):
+    def block(m: Coord):
+        rm, rs = tile_reduce(
+            reduce_dim=K, step=BK,
+            init_val=(tile_full((BM, 1), -inf, f32), tile_full((BM, 1), 0.0, f32)),
+            step_fn=lambda rm, rs, k: lse_step(rm, rs, X.slice((m, k), (BM, BK)),
+                                               tile_coord(k, (1, BK))),
+            associative=True, commutative=True,
+        )
+        LSE.store((m, 0), finish_lse(rm, rs))
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

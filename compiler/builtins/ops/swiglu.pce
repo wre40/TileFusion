@@ -1,0 +1,10 @@
+@tile_payload
+def gate(g: Tile[BM, BN, f32], u: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    return silu(g) * u
+
+@tile_kernel
+def swiglu(G: Tensor[M, N, f32], U: Tensor[M, N, f32], Y: Tensor[M, N, f32],
+           BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        Y.store((m, n), gate(G.slice((m, n), (BM, BN)), U.slice((m, n), (BM, BN))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

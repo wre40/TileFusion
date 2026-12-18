@@ -1,0 +1,35 @@
+@tile_payload
+def dq_step(dq: Tile[BM, BN, f32], q: Tile[BM, BN, f32], do_: Tile[BM, BN, f32],
+            lse: Tile[BM, 1, f32], di: Tile[BM, 1, f32], i: Tile[BM, 1, f32],
+            key: Tile[BK, BN, f32], v: Tile[BK, BN, f32], j: Tile[1, BK, f32]
+            ) -> Tile[BM, BN, f32]:
+    scores = tile_dot(q, transpose(key)) * SCALE
+    valid = ge(i, j) * lt(j, dim_scalar(K))
+    masked = select(valid, scores, -inf)
+    safe_lse = select(ge(lse, -1e37), lse, 0.0)
+    p = exp(masked - safe_lse)
+    dp = tile_dot(do_, transpose(v))
+    ds = p * (dp - di) * SCALE
+    return tile_dot(ds, key, dq)
+
+@tile_kernel
+def flash_attn_bwd_dq_causal(Q: Tensor[M, N, f32], Key: Tensor[K, N, f32], V: Tensor[K, N, f32],
+                             dO: Tensor[M, N, f32], LSE: Tensor[M, 1, f32], D: Tensor[M, 1, f32],
+                             dQ: Tensor[M, N, f32],
+                             BM: constexpr, BN: constexpr, BK: constexpr, SCALE: constexpr[f32]):
+    def block(b: Coord, m: Coord):
+        q = Q.view_slice((m, 0), (BM, BN))
+        do_ = dO.view_slice((m, 0), (BM, BN))
+        lse = LSE.view_slice((m, 0), (BM, 1))
+        di = D.view_slice((m, 0), (BM, 1))
+        i = tile_coord(m, (BM, 1))
+        dq = tile_reduce(
+            reduce_dim=K, step=BK, upper=min(K, m + BM),
+            init_val=tile_zeros((BM, BN), f32),
+            step_fn=lambda dq, k: dq_step(
+                dq, q, do_, lse, di, i, Key.view_slice((k, 0), (BK, BN)),
+                V.view_slice((k, 0), (BK, BN)), tile_coord(k, (1, BK))),
+            associative=True, commutative=True,
+        )
+        dQ.batch_store((m, 0), dq)
+    tile_map(grid_shape=(B, M), tile_shape=(1, BM), fn=block)

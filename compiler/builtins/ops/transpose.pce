@@ -1,0 +1,9 @@
+@tile_payload
+def swap_axes(x: Tile[BM, BN, f32]) -> Tile[BN, BM, f32]:
+    return transpose(x)
+
+@tile_kernel
+def transpose_matrix(X: Tensor[M, N, f32], Y: Tensor[N, M, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        Y.store((n, m), swap_axes(X.slice((m, n), (BM, BN))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

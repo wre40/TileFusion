@@ -1,0 +1,15 @@
+@tile_payload
+def max_step(cur: Tile[BM, 1, f32], x: Tile[BM, BK, f32], j: Tile[1, BK, f32]) -> Tile[BM, 1, f32]:
+    masked = select(lt(j, dim_scalar(K)), x, -inf)
+    row_m = tile_row_max(masked)
+    return select(ge(cur, row_m), cur, row_m)
+
+@tile_kernel
+def row_max(X: Tensor[M, K, f32], Y: Tensor[M, 1, f32], BM: constexpr, BK: constexpr):
+    def block(m: Coord):
+        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_full((BM, 1), -inf, f32),
+                        step_fn=lambda cur, k: max_step(cur, X.slice((m, k), (BM, BK)),
+                                                        tile_coord(k, (1, BK))),
+                        associative=True, commutative=True)
+        Y.store((m, 0), s)
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

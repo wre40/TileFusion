@@ -1,0 +1,120 @@
+name: CI (Core C++23 & Python CPU)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-cpp-tests:
+    name: Core C++23 (${{ matrix.preset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            preset: linux-xclang
+          - os: windows-latest
+            preset: windows-xclang
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          pixi-version: latest
+          cache: true
+
+      - name: Fetch Windows SDK for xclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pixi run xclang sdk fetch windows --accept-license
+
+      - name: Configure, build and test CPU backend combinations
+        shell: bash
+        run: |
+          for cpu in ON OFF; do
+            dir="build/ci/$cpu-OFF"
+            pixi run cmake --preset ${{ matrix.preset }} -B "$dir" -DTILEFUSION_ENABLE_CPU_BACKEND="$cpu" -DTILEFUSION_ENABLE_CUDA_BACKEND=OFF
+            pixi run cmake --build "$dir"
+            pixi run ctest --test-dir "$dir" --output-on-failure --no-tests=error
+          done
+
+  python-cpu-tests:
+    name: Python CPU (${{ matrix.preset }} / ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            preset: linux-xclang
+            python: "3.12"
+          - os: ubuntu-latest
+            preset: linux-xclang
+            python: "3.15t"
+          - os: windows-latest
+            preset: windows-xclang
+            python: "3.12"
+          - os: windows-latest
+            preset: windows-xclang
+            python: "3.15t"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          pixi-version: latest
+          cache: true
+
+      - name: Fetch Windows SDK for xclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pixi run xclang sdk fetch windows --accept-license
+
+      - name: Setup uv and Python ${{ matrix.python }}
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Create Python venv and install test dependencies
+        shell: bash
+        run: |
+          uv python install ${{ matrix.python }}
+          uv venv --python ${{ matrix.python }} .venv
+          uv pip install --python .venv/bin/python pytest nanobind nanobind-backend typing-extensions 2>/dev/null || \
+            uv pip install --python .venv/Scripts/python.exe pytest nanobind nanobind-backend typing-extensions
+          if [ -x .venv/bin/python ]; then
+            echo "PY_EXE=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
+          else
+            echo "PY_EXE=$(cygpath -m "$PWD/.venv/Scripts/python.exe")" >> "$GITHUB_ENV"
+          fi
+
+      - name: Configure Python extension (CPU-only)
+        shell: bash
+        run: |
+          pixi run --frozen cmake --preset ${{ matrix.preset }} -B build/python-cpu -DTILEFUSION_BUILD_PYTHON=ON -DTILEFUSION_ENABLE_CUDA_BACKEND=OFF -DPython_EXECUTABLE="$PY_EXE"
+
+      - name: Build _tilefusion Python module
+        run: pixi run --frozen cmake --build build/python-cpu --target _tilefusion
+
+      - name: Run Python CPU tests
+        run: pixi run --frozen ctest --test-dir build/python-cpu -R "tilefusion\.python\..*\.cpu" --no-tests=error --output-on-failure

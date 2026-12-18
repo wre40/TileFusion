@@ -1,0 +1,12 @@
+@tile_payload
+def apply_bwd(p: Tile[BM, BN, f32], dy: Tile[BM, BN, f32], dot: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
+    return p * (dy - dot)
+
+@tile_kernel
+def softmax_bwd_apply(P: Tensor[M, N, f32], DY: Tensor[M, N, f32], Dot: Tensor[M, 1, f32],
+                      DX: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        DX.store((m, n), apply_bwd(P.slice((m, n), (BM, BN)),
+                                   DY.slice((m, n), (BM, BN)),
+                                   Dot.slice((m, 0), (BM, 1))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

@@ -1,0 +1,12 @@
+@tile_payload
+def accumulate(s: Tile[BM, 1, f32], x: Tile[BM, BK, f32]) -> Tile[BM, 1, f32]:
+    return s + tile_row_sum(x)
+
+@tile_kernel
+def row_sum(X: Tensor[M, K, f32], Y: Tensor[M, 1, f32], BM: constexpr, BK: constexpr):
+    def block(m: Coord):
+        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_zeros((BM, 1), f32),
+                        step_fn=lambda cur, k: accumulate(cur, X.slice((m, k), (BM, BK))),
+                        associative=True, commutative=True)
+        Y.store((m, 0), s)
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

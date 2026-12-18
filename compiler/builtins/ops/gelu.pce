@@ -1,0 +1,13 @@
+@tile_payload
+def forward(x: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    u = 0.7978845608 * (x + 0.044715 * x * x * x)
+    pos = 2.0 / (1.0 + exp(0.0 - 2.0 * u)) - 1.0
+    neg = 1.0 - 2.0 / (1.0 + exp(2.0 * u))
+    t = select(ge(u, 0.0), pos, neg)
+    return 0.5 * x * (1.0 + t)
+
+@tile_kernel
+def gelu(X: Tensor[M, N, f32], Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        Y.store((m, n), forward(X.slice((m, n), (BM, BN))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

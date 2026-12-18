@@ -1,0 +1,10 @@
+@tile_payload
+def log_normalize(x: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    s = x - tile_row_max(x)
+    return s - log(tile_row_sum(exp(s)))
+
+@tile_kernel
+def log_softmax(X: Tensor[M, N, f32], Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord):
+        Y.store((m, 0), log_normalize(X.slice((m, 0), (BM, BN))))
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

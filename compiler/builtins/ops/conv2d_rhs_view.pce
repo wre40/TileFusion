@@ -1,0 +1,14 @@
+@tile_payload
+def product(s: Tile[BM, BN, f32], a: Tile[BM, BK, f32], b: Tile[BK, BN, f32]) -> Tile[BM, BN, f32]:
+    return tile_dot(a, b, s)
+
+@tile_kernel
+def conv2d_rhs_view(A: Tensor[M, K, f32], B: Tensor[K, N, f32], C: Tensor[M, N, f32],
+                    BM: constexpr, BN: constexpr, BK: constexpr):
+    def block(m: Coord, n: Coord):
+        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_zeros((BM, BN), f32),
+                        step_fn=lambda cur, k: product(cur, A.slice((m, k), (BM, BK)),
+                                                            B.view_slice((k, n), (BK, BN))),
+                        associative=True, commutative=True)
+        C.store((m, n), s)
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

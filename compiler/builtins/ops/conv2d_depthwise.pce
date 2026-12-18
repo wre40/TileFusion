@@ -1,0 +1,14 @@
+@tile_payload
+def accumulate(s: Tile[BM, BN, f32], a: Tile[BM, BN, f32], b: Tile[1, BN, f32]) -> Tile[BM, BN, f32]:
+    return s + a * b
+
+@tile_kernel
+def conv2d_depthwise(A: Tensor[M, N, f32], B: Tensor[K, N, f32], C: Tensor[M, N, f32],
+                     BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        s = tile_reduce(reduce_dim=K, step=1, init_val=tile_zeros((BM, BN), f32),
+                        step_fn=lambda cur, k: accumulate(cur, A.view_slice((m, n), (BM, BN)),
+                                                               B.slice((k, n), (1, BN))),
+                        associative=True, commutative=True)
+        C.store((m, n), s)
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

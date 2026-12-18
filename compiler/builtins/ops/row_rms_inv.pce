@@ -1,0 +1,17 @@
+@tile_payload
+def sq_step(s: Tile[BM, 1, f32], x: Tile[BM, BK, f32]) -> Tile[BM, 1, f32]:
+    return s + tile_row_sum(x * x)
+
+@tile_payload
+def finish_rms(s: Tile[BM, 1, f32]) -> Tile[BM, 1, f32]:
+    return rsqrt(s / dim_scalar(K) + EPS)
+
+@tile_kernel
+def row_rms_inv(X: Tensor[M, K, f32], InvRMS: Tensor[M, 1, f32],
+                BM: constexpr, BK: constexpr, EPS: constexpr[f32]):
+    def block(m: Coord):
+        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_zeros((BM, 1), f32),
+                        step_fn=lambda cur, k: sq_step(cur, X.slice((m, k), (BM, BK))),
+                        associative=True, commutative=True)
+        InvRMS.store((m, 0), finish_rms(s))
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

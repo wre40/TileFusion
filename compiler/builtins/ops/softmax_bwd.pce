@@ -1,0 +1,11 @@
+@tile_payload
+def backward(p: Tile[BM, BN, f32], dy: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    pg = p * dy
+    return pg - p * tile_row_sum(pg)
+
+@tile_kernel
+def softmax_bwd(P: Tensor[M, N, f32], DY: Tensor[M, N, f32], DX: Tensor[M, N, f32],
+                BM: constexpr, BN: constexpr):
+    def block(m: Coord):
+        DX.store((m, 0), backward(P.slice((m, 0), (BM, BN)), DY.slice((m, 0), (BM, BN))))
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

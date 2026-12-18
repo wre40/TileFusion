@@ -1,0 +1,17 @@
+@tile_payload
+def accumulate(s: Tile[BM, BN, f32], a: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    return s + a
+
+@tile_payload
+def finish(s: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    return s * SCALE
+
+@tile_kernel
+def spatial_reduce(A: Tensor[M, N, f32], C: Tensor[M, N, f32],
+                   BM: constexpr, BN: constexpr, SCALE: constexpr[f32]):
+    def block(m: Coord, n: Coord):
+        s = tile_reduce(reduce_dim=K, step=1, init_val=tile_zeros((BM, BN), f32),
+                        step_fn=lambda cur, k: accumulate(cur, A.view_slice((m, n), (BM, BN))),
+                        associative=True, commutative=True)
+        C.store((m, n), finish(s))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

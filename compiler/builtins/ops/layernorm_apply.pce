@@ -1,0 +1,12 @@
+@tile_payload
+def apply_ln(x: Tile[BM, BN, f32], mean: Tile[BM, 1, f32], inv: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
+    return (x - mean) * inv
+
+@tile_kernel
+def layernorm_apply(X: Tensor[M, N, f32], Mean: Tensor[M, 1, f32], InvStd: Tensor[M, 1, f32],
+                    Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        Y.store((m, n), apply_ln(X.slice((m, n), (BM, BN)),
+                                 Mean.slice((m, 0), (BM, 1)),
+                                 InvStd.slice((m, 0), (BM, 1))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

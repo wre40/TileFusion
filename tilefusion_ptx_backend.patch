@@ -1,0 +1,3200 @@
+diff --git a/host/backends/cuda/CMakeLists.txt b/host/backends/cuda/CMakeLists.txt
+index 89f4675..2d5bdc6 100644
+--- a/host/backends/cuda/CMakeLists.txt
++++ b/host/backends/cuda/CMakeLists.txt
+@@ -1,43 +1,62 @@
+-set(ttn_root "${PROJECT_SOURCE_DIR}/third_party/ttn")
+-set(libdevice "${ttn_root}/share/libdevice.10.bc")
+-add_library(tilefusion_ttn SHARED IMPORTED GLOBAL)
+-if(WIN32)
+-  set(ttn_binary "${ttn_root}/bin/ttn.dll")
+-  set_target_properties(tilefusion_ttn PROPERTIES
+-    IMPORTED_IMPLIB "${ttn_root}/lib/ttn.lib" IMPORTED_LOCATION "${ttn_binary}")
+-else()
+-  set(ttn_binary "${ttn_root}/lib/libttn.so")
+-  # Link by soname even when a packaged TTN has no DT_SONAME.
+-  set_target_properties(tilefusion_ttn PROPERTIES
+-    IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/libttn.so" IMPORTED_NO_SONAME TRUE)
+-endif()
+-
+-# Ship bitcode next to the loaded TTN library, independent of source tree and cwd.
+-set(ttn_dirs "${CMAKE_BINARY_DIR}")
+-if(WIN32 AND CMAKE_CONFIGURATION_TYPES)
+-  foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+-    list(APPEND ttn_dirs "${CMAKE_BINARY_DIR}/${config}")
+-  endforeach()
+-endif()
+-get_filename_component(ttn_name "${ttn_binary}" NAME)
+-foreach(dir IN LISTS ttn_dirs)
+-  configure_file("${ttn_binary}" "${dir}/${ttn_name}" COPYONLY)
+-  configure_file("${libdevice}" "${dir}/libdevice.10.bc" COPYONLY)
+-endforeach()
+-file(SHA256 "${ttn_binary}" ttn_sha256)
++option(TILEFUSION_CUDA_USE_TTN "Enable legacy TTN backend alongside direct PTX backend" ON)
+ 
+ target_sources(tilefusion_host PRIVATE
+   "${CMAKE_CURRENT_SOURCE_DIR}/cuda_driver.cpp"
+   "${CMAKE_CURRENT_SOURCE_DIR}/cuda_device.cpp"
+   "${CMAKE_CURRENT_SOURCE_DIR}/cuda_target.cpp"
+-  "${CMAKE_CURRENT_SOURCE_DIR}/ttn_compiler.cpp"
+   "${CMAKE_CURRENT_SOURCE_DIR}/cuda_kernel_cache.cpp"
+-  "${CMAKE_CURRENT_SOURCE_DIR}/pce_to_ttir.cpp"
+-  "${CMAKE_CURRENT_SOURCE_DIR}/view_ttir.cpp"
+-  "${CMAKE_CURRENT_SOURCE_DIR}/extern_ttir.cpp")
+-target_include_directories(tilefusion_host PRIVATE "${ttn_root}/include")
+-target_link_libraries(tilefusion_host PRIVATE tilefusion_ttn ${CMAKE_DL_LIBS})
+-target_compile_definitions(tilefusion_host PRIVATE TF_TTN_SHA256="${ttn_sha256}")
++  "${CMAKE_CURRENT_SOURCE_DIR}/../gpu/tile_plan.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_view.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_mem.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_mma.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_convert.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_epilogue.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_pipeline.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_payload.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_lower.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ptx/ptx_extern.cpp")
++target_link_libraries(tilefusion_host PRIVATE ${CMAKE_DL_LIBS})
++
++if(TILEFUSION_CUDA_USE_TTN)
++  set(ttn_root "${PROJECT_SOURCE_DIR}/third_party/ttn")
++  set(libdevice "${ttn_root}/share/libdevice.10.bc")
++  add_library(tilefusion_ttn SHARED IMPORTED GLOBAL)
++  if(WIN32)
++    set(ttn_binary "${ttn_root}/bin/ttn.dll")
++    set_target_properties(tilefusion_ttn PROPERTIES
++      IMPORTED_IMPLIB "${ttn_root}/lib/ttn.lib" IMPORTED_LOCATION "${ttn_binary}")
++  else()
++    set(ttn_binary "${ttn_root}/lib/libttn.so")
++    # Link by soname even when a packaged TTN has no DT_SONAME.
++    set_target_properties(tilefusion_ttn PROPERTIES
++      IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/libttn.so" IMPORTED_NO_SONAME TRUE)
++  endif()
++
++  # Ship bitcode next to the loaded TTN library, independent of source tree and cwd.
++  set(ttn_dirs "${CMAKE_BINARY_DIR}")
++  if(WIN32 AND CMAKE_CONFIGURATION_TYPES)
++    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
++      list(APPEND ttn_dirs "${CMAKE_BINARY_DIR}/${config}")
++    endforeach()
++  endif()
++  get_filename_component(ttn_name "${ttn_binary}" NAME)
++  foreach(dir IN LISTS ttn_dirs)
++    configure_file("${ttn_binary}" "${dir}/${ttn_name}" COPYONLY)
++    configure_file("${libdevice}" "${dir}/libdevice.10.bc" COPYONLY)
++  endforeach()
++  file(SHA256 "${ttn_binary}" ttn_sha256)
++
++  target_sources(tilefusion_host PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/ttn_compiler.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/pce_to_ttir.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/view_ttir.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/extern_ttir.cpp")
++  target_include_directories(tilefusion_host PRIVATE "${ttn_root}/include")
++  target_link_libraries(tilefusion_host PRIVATE tilefusion_ttn)
++  target_compile_definitions(tilefusion_host PRIVATE
++    TILEFUSION_CUDA_USE_TTN=1
++    TF_TTN_SHA256="${ttn_sha256}")
++endif()
+ 
+ if(TILEFUSION_BUILD_TESTS)
+   add_executable(tilefusion_cuda_test "${PROJECT_SOURCE_DIR}/tests/host/cuda/device.cpp")
+@@ -46,5 +65,7 @@ if(TILEFUSION_BUILD_TESTS)
+   set_target_properties(tilefusion_cuda_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+   add_test(NAME tilefusion.host.cuda COMMAND tilefusion_cuda_test)
+   add_test(NAME tilefusion.host.cuda.probe COMMAND tilefusion_cuda_test --probe)
+-  set_tests_properties(tilefusion.host.cuda PROPERTIES SKIP_RETURN_CODE 77)
++  add_test(NAME tilefusion.host.cuda.ptx COMMAND tilefusion_cuda_test)
++  set_tests_properties(tilefusion.host.cuda tilefusion.host.cuda.ptx PROPERTIES SKIP_RETURN_CODE 77)
++  set_tests_properties(tilefusion.host.cuda.ptx PROPERTIES ENVIRONMENT "TILEFUSION_CUDA_BACKEND=ptx")
+ endif()
+diff --git a/host/backends/cuda/cuda_device.cpp b/host/backends/cuda/cuda_device.cpp
+index e1affb6..c1c4fdd 100644
+--- a/host/backends/cuda/cuda_device.cpp
++++ b/host/backends/cuda/cuda_device.cpp
+@@ -1,10 +1,23 @@
+ #include "cuda_driver.hpp"
+ 
++#include <cstdlib>
++
+ namespace tilefusion::host::detail::cuda {
+ namespace {
+ 
+ CUdeviceptr address(const void* p) { return reinterpret_cast<CUdeviceptr>(p); }
+ 
++bool use_ptx_backend() {
++#ifndef TILEFUSION_CUDA_USE_TTN
++  return true;
++#else
++  if (const char* env = std::getenv("TILEFUSION_CUDA_BACKEND")) {
++    return std::string_view(env) == "ptx";
++  }
++  return false;
++#endif
++}
++
+ class Device final : public Accelerator {
+  public:
+   explicit Device(std::shared_ptr<Driver> drv) : d(std::move(drv)), cache(d) {}
+@@ -14,13 +27,28 @@ class Device final : public Accelerator {
+ 
+   Kernel compile(const ScheduledKernel& kernel, DType storage) override {
+     d->bind();
+-    const bool allow_tf32 = d->target.spec.cuda && d->target.spec.cuda->tf32;
+-    if (kernel.schedule.split_k <= 1) {
++    const bool use_ptx = use_ptx_backend();
++    auto compile_stage1 = [&]() -> Kernel {
++      if (use_ptx) return cache.load_ptx(ptx::lower_ptx(kernel, d->target.spec, storage));
++#ifdef TILEFUSION_CUDA_USE_TTN
++      const bool allow_tf32 = d->target.spec.cuda && d->target.spec.cuda->tf32;
+       return cache.compile(lower(kernel, storage, allow_tf32));
+-    }
++#else
++      return cache.load_ptx(ptx::lower_ptx(kernel, d->target.spec, storage));
++#endif
++    };
++    if (kernel.schedule.split_k <= 1) return compile_stage1();
++
+     const std::size_t elems = kernel.shape.m * kernel.shape.n;
+-    auto stage1 = cache.compile(lower(kernel, storage, allow_tf32));
+-    auto stage2 = cache.compile(lower_split_k_reduce(kernel.schedule.split_k, elems, storage));
++    auto stage1 = compile_stage1();
++    Kernel stage2 = [&]() -> Kernel {
++      if (use_ptx) return cache.load_ptx(ptx::lower_split_k_reduce_ptx(kernel.schedule.split_k, elems, d->target.spec, storage));
++#ifdef TILEFUSION_CUDA_USE_TTN
++      return cache.compile(lower_split_k_reduce(kernel.schedule.split_k, elems, storage));
++#else
++      return cache.load_ptx(ptx::lower_split_k_reduce_ptx(kernel.schedule.split_k, elems, d->target.spec, storage));
++#endif
++    }();
+     auto partials = allocate(kernel.schedule.split_k * elems * sizeof(float));
+     return [partials = std::move(partials), s1 = std::move(stage1), s2 = std::move(stage2)](
+                Args args, void* stream) {
+@@ -34,13 +62,41 @@ class Device final : public Accelerator {
+ 
+   Kernel compile_batched(const BatchedKernelStep& batch, DType storage) override {
+     d->bind();
++    if (use_ptx_backend()) {
++      struct Entry { Kernel fn; std::size_t arity; };
++      std::vector<Entry> entries;
++      entries.reserve(batch.items.size());
++      for (const auto& item : batch.items) {
++        ScheduledKernel sk = batch.proto;
++        sk.shape = item.shape;
++        entries.push_back({compile(sk, storage), item.inputs.size() + item.outputs.size()});
++      }
++      return [entries = std::move(entries)](Args args, void* stream) {
++        std::size_t off = 0;
++        for (const auto& e : entries) {
++          e.fn(args.subspan(off, e.arity), stream);
++          off += e.arity;
++        }
++      };
++    }
++#ifdef TILEFUSION_CUDA_USE_TTN
+     const bool allow_tf32 = d->target.spec.cuda && d->target.spec.cuda->tf32;
+     return cache.compile(lower_batched(batch, storage, allow_tf32));
++#else
++    return {};
++#endif
+   }
+ 
+   Kernel compile_external(const ExternalOp& op) override {
+     d->bind();
+-    auto kernel = cache.compile(lower_external(op));
++    Kernel kernel = [&]() -> Kernel {
++      if (use_ptx_backend()) return cache.load_ptx(ptx::lower_external_ptx(op, d->target.spec));
++#ifdef TILEFUSION_CUDA_USE_TTN
++      return cache.compile(lower_external(op));
++#else
++      return cache.load_ptx(ptx::lower_external_ptx(op, d->target.spec));
++#endif
++    }();
+     if (op.op != Op::scatter_add_rows) return kernel;
+     const auto bytes = op.output_shape.first * op.output_shape.second * dtype_byte_width(op.dtype);
+     return [drv = d, bytes, kernel = std::move(kernel)](Args args, void* stream) {
+@@ -170,8 +226,6 @@ class Device final : public Accelerator {
+ };
+ 
+ Profile::EffectiveLimits Device::calibrate() {
+-  // Warm up JIT and device outside the timed interval. Measure both f16 and f32 (TF32) GEMMs
+-  // plus device copy bandwidth on a working set larger than L2.
+   auto s = stream();
+   const auto p = profile();
+   constexpr std::size_t side = 1024, bytes = side * side * sizeof(float);
+@@ -209,8 +263,6 @@ Profile::EffectiveLimits Device::calibrate() {
+ namespace tilefusion::host::detail {
+ 
+ std::unique_ptr<Accelerator> make_cuda() {
+-  // Host handles carry only logical device 0. All instances must share the
+-  // same primary context, even when each keeps a separate module cache.
+   const auto request = cuda::requested_device();
+   static const auto driver = cuda::open_driver(request);
+   if (!driver) {
+diff --git a/host/backends/cuda/cuda_driver.hpp b/host/backends/cuda/cuda_driver.hpp
+index e926e91..883e60b 100644
+--- a/host/backends/cuda/cuda_driver.hpp
++++ b/host/backends/cuda/cuda_driver.hpp
+@@ -3,6 +3,7 @@
+ #include "internal/backend_iface.hpp"
+ #include "cuda_driver_abi.hpp"
+ #include "hardware_table.hpp"
++#include "ptx/ptx_emitter.hpp"
+ 
+ namespace tilefusion::host::detail::cuda {
+ 
+@@ -56,12 +57,14 @@ struct Artifact {
+   std::string entry, ptx;
+ };
+ 
++#ifdef TILEFUSION_CUDA_USE_TTN
+ Source lower(const ScheduledKernel&, DType storage, bool allow_tf32 = false);
+ Source lower_split_k_reduce(std::size_t split_k, std::size_t elems, DType storage);
+ Source lower_batched(const BatchedKernelStep&, DType storage, bool allow_tf32 = false);
+ Source lower_external(const ExternalOp& op);
+ std::string key_for(const Source&, const Target&);
+ Artifact compile_or_load_ptx(const Source&, const Profile::CudaInfo&, const std::string& key);
++#endif
+ 
+ struct CacheStats { std::size_t memory{}, disk{}, compiled{}; };
+ void record_memory_hit() noexcept;
+@@ -70,9 +73,14 @@ CacheStats cache_stats();
+ class Cache {
+  public:
+   explicit Cache(std::shared_ptr<Driver> driver) : driver_(std::move(driver)) {}
++#ifdef TILEFUSION_CUDA_USE_TTN
+   Kernel compile(Source source);
++#endif
++  Kernel load_ptx(ptx::PtxKernel kernel);
+ 
+  private:
++  Kernel load_module_and_wrap(const Artifact& a, std::array<unsigned, 3> grid, bool append_ttn_scratch);
++
+   std::shared_ptr<Driver> driver_;
+   std::mutex mutex_;
+   std::unordered_map<std::string, Kernel> kernels_;
+diff --git a/host/backends/cuda/cuda_kernel_cache.cpp b/host/backends/cuda/cuda_kernel_cache.cpp
+index 48e81d8..6133faa 100644
+--- a/host/backends/cuda/cuda_kernel_cache.cpp
++++ b/host/backends/cuda/cuda_kernel_cache.cpp
+@@ -1,26 +1,39 @@
+ #include "cuda_driver.hpp"
+ 
++#include <atomic>
++
+ namespace tilefusion::host::detail::cuda {
++namespace {
+ 
+-Kernel Cache::compile(Source source) {
+-  if (source.empty()) return [](Args, void*) {};
++#ifndef TILEFUSION_CUDA_USE_TTN
++std::atomic<std::size_t> g_ptx_mem_hits{0};
++#endif
++
++std::uint64_t fnv1a_64(std::string_view s) noexcept {
++  std::uint64_t h = 14695981039346656037ULL;
++  for (unsigned char c : s) {
++    h ^= c;
++    h *= 1099511628211ULL;
++  }
++  return h;
++}
++
++std::string key_for_ptx(const ptx::PtxKernel& k, const Target& target) {
++  return std::format("tf-ptx-v1:{}:sm{}:{},{},{}:{}:{}:{:016x}",
++                     k.entry, target.spec.cuda->compute_capability,
++                     k.grid[0], k.grid[1], k.grid[2], k.warps, k.shared, fnv1a_64(k.ptx));
++}
++
++}  // namespace
++
++#ifndef TILEFUSION_CUDA_USE_TTN
++void record_memory_hit() noexcept { g_ptx_mem_hits.fetch_add(1, std::memory_order_relaxed); }
++CacheStats cache_stats() { return {g_ptx_mem_hits.load(std::memory_order_relaxed), 0, 0}; }
++#endif
++
++Kernel Cache::load_module_and_wrap(const Artifact& a, std::array<unsigned, 3> grid, bool append_ttn_scratch) {
+   const auto& d = driver_;
+   const auto& target = d->target;
+-  for (std::size_t axis = 0; axis < 3; ++axis) {
+-    if (source.grid[axis] > target.max_grid[axis])
+-      throw std::runtime_error("CUDA grid exceeds device limit");
+-  }
+-  if (!std::has_single_bit(static_cast<unsigned>(source.warps)) || source.stages <= 0)
+-    throw std::invalid_argument("TTN requires power-of-two warps and positive pipeline stages");
+-  target.block_threads(source.warps);
+-  const auto key = key_for(source, target);
+-  std::lock_guard lock(mutex_);
+-  if (auto hit = kernels_.find(key); hit != kernels_.end()) {
+-    record_memory_hit();
+-    return hit->second;
+-  }
+-  const auto a = compile_or_load_ptx(source, *target.spec.cuda, key);
+-  // Warp specialization can change the launch block after scheduling.
+   const auto threads = target.block_threads(a.warps);
+   CUmodule module;
+   d->check(d->cuModuleLoadDataEx(&module, a.ptx.c_str(), 0, nullptr, nullptr));
+@@ -37,27 +50,71 @@ Kernel Cache::compile(Source source) {
+   d->check(d->cuFuncGetAttribute(&static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn));
+   if (target.needs_optin(static_bytes, a.shared))
+     d->check(d->cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, a.shared));
+-  Kernel launch = [d, owner, fn, grid = source.grid, threads, shared = a.shared]
+-                  (Args args, void* stream) {
++
++  return [d, owner, fn, grid, threads, shared = a.shared, append_ttn_scratch](Args args, void* stream) {
+     d->bind();
+-    // TTN appends global and profiling scratch pointers even when both sizes are zero.
+     constexpr std::size_t kStackCap = 16;
++    const std::size_t extra = append_ttn_scratch ? 2 : 0;
+     void* scratch = nullptr;
+     auto invoke = [&](void** params) {
+       for (std::size_t i = 0; i < args.size(); ++i) params[i] = const_cast<void**>(&args[i]);
+-      params[args.size()] = &scratch;
+-      params[args.size() + 1] = &scratch;
++      if (append_ttn_scratch) {
++        params[args.size()] = &scratch;
++        params[args.size() + 1] = &scratch;
++      }
+       d->check(d->cuLaunchKernel(fn, grid[0], grid[1], grid[2], threads, 1, 1, shared,
+                                  static_cast<CUstream>(stream), params, nullptr));
+     };
+-    if (args.size() + 2 <= kStackCap) {
++    if (args.size() + extra <= kStackCap) {
+       std::array<void*, kStackCap> params;
+       invoke(params.data());
+     } else {
+-      std::vector<void*> params(args.size() + 2);
++      std::vector<void*> params(args.size() + extra);
+       invoke(params.data());
+     }
+   };
++}
++
++#ifdef TILEFUSION_CUDA_USE_TTN
++Kernel Cache::compile(Source source) {
++  if (source.empty()) return [](Args, void*) {};
++  const auto& target = driver_->target;
++  for (std::size_t axis = 0; axis < 3; ++axis) {
++    if (source.grid[axis] > target.max_grid[axis])
++      throw std::runtime_error("CUDA grid exceeds device limit");
++  }
++  if (!std::has_single_bit(static_cast<unsigned>(source.warps)) || source.stages <= 0)
++    throw std::invalid_argument("TTN requires power-of-two warps and positive pipeline stages");
++  target.block_threads(source.warps);
++  const auto key = key_for(source, target);
++  std::lock_guard lock(mutex_);
++  if (auto hit = kernels_.find(key); hit != kernels_.end()) {
++    record_memory_hit();
++    return hit->second;
++  }
++  const auto a = compile_or_load_ptx(source, *target.spec.cuda, key);
++  Kernel launch = load_module_and_wrap(a, source.grid, true);
++  kernels_.emplace(key, launch);
++  return launch;
++}
++#endif
++
++Kernel Cache::load_ptx(ptx::PtxKernel kernel) {
++  if (kernel.empty()) return [](Args, void*) {};
++  const auto& target = driver_->target;
++  for (std::size_t axis = 0; axis < 3; ++axis) {
++    if (kernel.grid[axis] > target.max_grid[axis])
++      throw std::runtime_error("CUDA grid exceeds device limit");
++  }
++  target.block_threads(kernel.warps);
++  const auto key = key_for_ptx(kernel, target);
++  std::lock_guard lock(mutex_);
++  if (auto hit = kernels_.find(key); hit != kernels_.end()) {
++    record_memory_hit();
++    return hit->second;
++  }
++  Artifact a{kernel.warps, kernel.shared, std::move(kernel.entry), std::move(kernel.ptx)};
++  Kernel launch = load_module_and_wrap(a, kernel.grid, false);
+   kernels_.emplace(key, launch);
+   return launch;
+ }
+diff --git a/host/backends/cuda/ptx/ptx_convert.cpp b/host/backends/cuda/ptx/ptx_convert.cpp
+new file mode 100644
+index 0000000..4d01a6a
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_convert.cpp
+@@ -0,0 +1,145 @@
++#include "ptx_emitter.hpp"
++
++#include <algorithm>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++int emit_ptr_add(PtxEmitter& e, int base_rd, int elem_off_r, std::size_t elem_bytes);
++
++// Convert mma_accum (4 f32 per 16x8 tile) to mma_packed_a for chained dot (e.g. FlashAttn P@V).
++gpu::TileReg convert_mma_to_packed_a(PtxEmitter& e, const gpu::TileReg& p_tile, DType ab_dtype) {
++  if (p_tile.layout != gpu::RegLayoutKind::mma_accum)
++    throw std::runtime_error("convert_mma_to_packed_a: expected mma_accum");
++  const bool is_tf32 = (ab_dtype == DType::f32);
++  const int wn = p_tile.wn_tiles;
++  const int k_steps = std::max(1, is_tf32 ? wn : (wn / 2));
++  gpu::TileReg out{gpu::RegLayoutKind::mma_packed_a, {p_tile.type.shape, ab_dtype}, {}, p_tile.wm_tiles, k_steps};
++  out.regs.reserve(static_cast<std::size_t>(p_tile.wm_tiles * k_steps * 4));
++  const std::string cvt2 = (ab_dtype == DType::bf16) ? "cvt.rn.bf16x2.f32 " : "cvt.rn.f16x2.f32 ";
++
++  for (int im = 0; im < p_tile.wm_tiles; ++im) {
++    if (is_tf32) {
++      for (int ks = 0; ks < k_steps; ++ks) {
++        const std::size_t base = static_cast<std::size_t>((im * wn + ks) * 4);
++        for (int q = 0; q < 4; ++q) {
++          int dst = e.alloc_r();
++          e.line("cvt.rna.tf32.f32 " + e.r(dst) + ", " + e.f(p_tile.regs[base + q]) + ";");
++          out.regs.push_back(dst);
++        }
++      }
++    } else {
++      for (int ks = 0; ks < k_steps; ++ks) {
++        const int in0 = ks * 2, in1 = std::min(wn - 1, ks * 2 + 1);
++        const std::size_t b0 = static_cast<std::size_t>((im * wn + in0) * 4);
++        const std::size_t b1 = static_cast<std::size_t>((im * wn + in1) * 4);
++        int a0 = e.alloc_r(), a1 = e.alloc_r(), a2 = e.alloc_r(), a3 = e.alloc_r();
++        e.line(cvt2 + e.r(a0) + ", " + e.f(p_tile.regs[b0 + 1]) + ", " + e.f(p_tile.regs[b0 + 0]) + ";");
++        e.line(cvt2 + e.r(a1) + ", " + e.f(p_tile.regs[b0 + 3]) + ", " + e.f(p_tile.regs[b0 + 2]) + ";");
++        e.line(cvt2 + e.r(a2) + ", " + e.f(p_tile.regs[b1 + 1]) + ", " + e.f(p_tile.regs[b1 + 0]) + ";");
++        e.line(cvt2 + e.r(a3) + ", " + e.f(p_tile.regs[b1 + 3]) + ", " + e.f(p_tile.regs[b1 + 2]) + ";");
++        out.regs.insert(out.regs.end(), {a0, a1, a2, a3});
++      }
++    }
++  }
++  return out;
++}
++
++// Compute per-lane MMA row/col coordinate vectors (mma_row_vec or mma_col_vec).
++gpu::TileReg emit_coord_for_mma(PtxEmitter& e, const gpu::WarpTiling& wt, int axis, int base_r,
++                                const pce::Tile& tile, int warp_m_base_r, int warp_n_base_r, int lane_r) {
++  if (axis == 0) {
++    gpu::TileReg out{gpu::RegLayoutKind::mma_row_vec, tile, {}, wt.wm_tiles, 1};
++    int ldiv4 = e.alloc_r();
++    e.line("shr.u32 " + e.r(ldiv4) + ", " + e.r(lane_r) + ", 2;");
++    for (int im = 0; im < wt.wm_tiles; ++im) {
++      for (int off : {im * 16, im * 16 + 8}) {
++        int r_i = e.alloc_r(), f_v = e.alloc_f();
++        e.line("add.u32 " + e.r(r_i) + ", " + e.r(base_r) + ", " + e.r(warp_m_base_r) + ";");
++        e.line("add.u32 " + e.r(r_i) + ", " + e.r(r_i) + ", " + e.r(ldiv4) + ";");
++        if (off > 0) e.line("add.u32 " + e.r(r_i) + ", " + e.r(r_i) + ", " + std::to_string(off) + ";");
++        e.line("cvt.rn.f32.u32 " + e.f(f_v) + ", " + e.r(r_i) + ";");
++        out.regs.push_back(f_v);
++      }
++    }
++    return out;
++  }
++  gpu::TileReg out{gpu::RegLayoutKind::mma_col_vec, tile, {}, 1, wt.wn_tiles};
++  int lmod4 = e.alloc_r(), c0_lane = e.alloc_r();
++  e.line("and.b32 " + e.r(lmod4) + ", " + e.r(lane_r) + ", 3;");
++  e.line("shl.b32 " + e.r(c0_lane) + ", " + e.r(lmod4) + ", 1;");
++  for (int in = 0; in < wt.wn_tiles; ++in) {
++    for (int dc = 0; dc < 2; ++dc) {
++      int c_i = e.alloc_r(), f_v = e.alloc_f();
++      e.line("add.u32 " + e.r(c_i) + ", " + e.r(base_r) + ", " + e.r(warp_n_base_r) + ";");
++      e.line("add.u32 " + e.r(c_i) + ", " + e.r(c_i) + ", " + e.r(c0_lane) + ";");
++      if (in * 8 + dc > 0) e.line("add.u32 " + e.r(c_i) + ", " + e.r(c_i) + ", " + std::to_string(in * 8 + dc) + ";");
++      e.line("cvt.rn.f32.u32 " + e.f(f_v) + ", " + e.r(c_i) + ";");
++      out.regs.push_back(f_v);
++    }
++  }
++  return out;
++}
++
++// Load a 1D broadcast slice (1xN or Mx1) directly into mma_col_vec / mma_row_vec registers.
++gpu::TileReg emit_1d_slice_for_mma(PtxEmitter& e, const gpu::WarpTiling& wt, int gmem_base_rd,
++                                   int batch_r, int row_base_r, int col_base_r,
++                                   std::size_t global_rows, std::size_t global_cols,
++                                   const pce::Slice& sl, int warp_m_base_r, int warp_n_base_r, int lane_r) {
++  const std::size_t eb = PtxEmitter::elem_bytes(sl.type.dtype);
++  const bool is_col_vec = (sl.type.shape[0] == 1 && sl.type.shape[1] > 1);
++  auto load_elem = [&](int gr, int gc) {
++    int p_r = e.alloc_p(), p_c = e.alloc_p(), p_ok = e.alloc_p(), off = e.alloc_r();
++    e.line("setp.lt.u32 " + e.p(p_r) + ", " + e.r(gr) + ", " + std::to_string(global_rows) + ";");
++    e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(gc) + ", " + std::to_string(global_cols) + ";");
++    e.line("and.pred " + e.p(p_ok) + ", " + e.p(p_r) + ", " + e.p(p_c) + ";");
++    e.line("mad.lo.u32 " + e.r(off) + ", " + e.r(gr) + ", " + std::to_string(global_cols) + ", " + e.r(gc) + ";");
++    if (batch_r >= 0) e.line("mad.lo.u32 " + e.r(off) + ", " + e.r(batch_r) + ", " + std::to_string(global_rows * global_cols) + ", " + e.r(off) + ";");
++    int ptr = emit_ptr_add(e, gmem_base_rd, off, eb);
++    int fv = e.alloc_f();
++    e.mov_f32(fv, sl.pad);
++    if (sl.type.dtype == DType::f32) {
++      e.line("@" + e.p(p_ok) + " ld.global.f32 " + e.f(fv) + ", [" + e.rd(ptr) + "];");
++    } else {
++      int v16 = e.alloc_r(); e.mov_u32(v16, 0);
++      e.line("@" + e.p(p_ok) + " ld.global.u16 " + e.r(v16) + ", [" + e.rd(ptr) + "];");
++      e.line("cvt.f32." + std::string(PtxEmitter::ptx_ty(sl.type.dtype)) + " " + e.f(fv) + ", " + e.r(v16) + ";");
++    }
++    return fv;
++  };
++
++  if (is_col_vec) {
++    gpu::TileReg out{gpu::RegLayoutKind::mma_col_vec, sl.type, {}, 1, wt.wn_tiles};
++    int lmod4 = e.alloc_r(), c0_lane = e.alloc_r();
++    e.line("and.b32 " + e.r(lmod4) + ", " + e.r(lane_r) + ", 3;");
++    e.line("shl.b32 " + e.r(c0_lane) + ", " + e.r(lmod4) + ", 1;");
++    for (int in = 0; in < wt.wn_tiles; ++in) {
++      for (int dc = 0; dc < 2; ++dc) {
++        int gc = e.alloc_r();
++        e.line("add.u32 " + e.r(gc) + ", " + e.r(col_base_r) + ", " + e.r(warp_n_base_r) + ";");
++        e.line("add.u32 " + e.r(gc) + ", " + e.r(gc) + ", " + e.r(c0_lane) + ";");
++        if (in * 8 + dc > 0) e.line("add.u32 " + e.r(gc) + ", " + e.r(gc) + ", " + std::to_string(in * 8 + dc) + ";");
++        out.regs.push_back(load_elem(row_base_r, gc));
++      }
++    }
++    return out;
++  }
++
++  gpu::TileReg out{gpu::RegLayoutKind::mma_row_vec, sl.type, {}, wt.wm_tiles, 1};
++  int ldiv4 = e.alloc_r();
++  e.line("shr.u32 " + e.r(ldiv4) + ", " + e.r(lane_r) + ", 2;");
++  for (int im = 0; im < wt.wm_tiles; ++im) {
++    for (int off : {im * 16, im * 16 + 8}) {
++      int gr = e.alloc_r();
++      e.line("add.u32 " + e.r(gr) + ", " + e.r(row_base_r) + ", " + e.r(warp_m_base_r) + ";");
++      e.line("add.u32 " + e.r(gr) + ", " + e.r(gr) + ", " + e.r(ldiv4) + ";");
++      if (off > 0) e.line("add.u32 " + e.r(gr) + ", " + e.r(gr) + ", " + std::to_string(off) + ";");
++      out.regs.push_back(load_elem(gr, col_base_r));
++    }
++  }
++  return out;
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_emitter.hpp b/host/backends/cuda/ptx/ptx_emitter.hpp
+new file mode 100644
+index 0000000..6b3ae3a
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_emitter.hpp
+@@ -0,0 +1,170 @@
++#pragma once
++
++#include "../../gpu/tile_plan.hpp"
++
++#include <array>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <string_view>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++struct PtxKernel {
++  std::string entry;
++  std::string ptx;
++  std::array<unsigned, 3> grid{};
++  int warps = 1;
++  int shared = 0;
++
++  [[nodiscard]] bool empty() const noexcept { return !grid[0] || !grid[1] || !grid[2]; }
++};
++
++// Streaming PTX emitter: flat virtual registers, zero AST, driven by HardwareProfile::CudaInfo.
++class PtxEmitter {
++ public:
++  void emit_header(const std::string& entry, const common::HardwareProfile::CudaInfo& info,
++                   int threads, int min_cta, std::size_t num_ptrs, int smem_bytes) {
++    char buf[256];
++    std::snprintf(buf, sizeof(buf),
++                  ".version %d.%d\n.target sm_%d\n.address_size 64\n\n",
++                  info.ptx_version / 10, info.ptx_version % 10, info.compute_capability);
++    header_ += buf;
++    if (smem_bytes > 0) header_ += ".extern .shared .align 128 .b8 smem[];\n\n";
++    std::snprintf(buf, sizeof(buf), ".visible .entry %s(\n", entry.c_str());
++    header_ += buf;
++    for (std::size_t i = 0; i < num_ptrs; ++i) {
++      std::snprintf(buf, sizeof(buf), "    .param .u64 p%zu%s\n", i, (i + 1 < num_ptrs) ? "," : "");
++      header_ += buf;
++    }
++    std::snprintf(buf, sizeof(buf), ")\n.maxntid %d, 1, 1\n", threads);
++    header_ += buf;
++    if (min_cta > 0) {
++      std::snprintf(buf, sizeof(buf), ".minnctapersm %d\n", min_cta);
++      header_ += buf;
++    }
++    header_ += "{\n";
++  }
++
++  std::string finalize() const {
++    std::string out;
++    out.reserve(header_.size() + body_.size() + 256);
++    out += header_;
++    char decl[128];
++    if (n_pred_ > 0) { std::snprintf(decl, sizeof(decl), "    .reg .pred %%p<%d>;\n", n_pred_); out += decl; }
++    if (n_u32_ > 0)  { std::snprintf(decl, sizeof(decl), "    .reg .b32 %%r<%d>;\n", n_u32_); out += decl; }
++    if (n_u64_ > 0)  { std::snprintf(decl, sizeof(decl), "    .reg .b64 %%rd<%d>;\n", n_u64_); out += decl; }
++    if (n_f32_ > 0)  { std::snprintf(decl, sizeof(decl), "    .reg .f32 %%f<%d>;\n", n_f32_); out += decl; }
++    out += "\n";
++    out += body_;
++    out += "    ret;\n}\n";
++    return out;
++  }
++
++  int alloc_p() { return n_pred_++; }
++  int alloc_r() { return n_u32_++; }
++  int alloc_rd() { return n_u64_++; }
++  int alloc_f() { return n_f32_++; }
++  int alloc_label() { return n_lbl_++; }
++
++  static std::string p(int id) { return "%p" + std::to_string(id); }
++  static std::string r(int id) { return "%r" + std::to_string(id); }
++  static std::string rd(int id) { return "%rd" + std::to_string(id); }
++  static std::string f(int id) { return "%f" + std::to_string(id); }
++
++  static std::string f32_hex(float v) {
++    std::uint32_t bits = 0;
++    std::memcpy(&bits, &v, sizeof(bits));
++    char buf[32];
++    std::snprintf(buf, sizeof(buf), "0f%08X", bits);
++    return buf;
++  }
++
++  static const char* ptx_ty(DType dt) noexcept {
++    if (dt == DType::f16) return "f16";
++    if (dt == DType::bf16) return "bf16";
++    return "f32";
++  }
++
++  static std::size_t elem_bytes(DType dt) noexcept {
++    return std::max<std::size_t>(1, dtype_bit_width(dt) / 8);
++  }
++
++  void line(std::string_view s) { body_ += "    "; body_ += s; body_ += "\n"; }
++  void label(int id) { body_ += "L_" + std::to_string(id) + ":\n"; }
++  void br(int lbl) { line("bra L_" + std::to_string(lbl) + ";"); }
++  void br_if(int pred, int lbl, bool neg = false) { line((neg ? "@!" : "@") + p(pred) + " bra L_" + std::to_string(lbl) + ";"); }
++
++  int load_param_u64(std::size_t idx) {
++    int d = alloc_rd();
++    line("ld.param.u64 " + rd(d) + ", [p" + std::to_string(idx) + "];");
++    return d;
++  }
++
++  int mov_sreg(std::string_view sreg) {
++    int d = alloc_r();
++    line("mov.u32 " + r(d) + ", %" + std::string(sreg) + ";");
++    return d;
++  }
++
++  int smem_base_u32() {
++    int d = alloc_r();
++    line("mov.u32 " + r(d) + ", smem;");
++    return d;
++  }
++
++  void mov_f32(int dst, float val) { line("mov.f32 " + f(dst) + ", " + f32_hex(val) + ";"); }
++  void mov_u32(int dst, std::uint32_t val) { line("mov.u32 " + r(dst) + ", " + std::to_string(val) + ";"); }
++  void bar_sync() { line("bar.sync 0;"); }
++
++  void cp_async_cg_16b(int smem_r, int gmem_rd, int src_size_r) {
++    line("cp.async.cg.shared.global [" + r(smem_r) + "], [" + rd(gmem_rd) + "], 16, " + r(src_size_r) + ";");
++  }
++  void cp_async_commit() { line("cp.async.commit_group;"); }
++  void cp_async_wait(int n) { line("cp.async.wait_group " + std::to_string(n) + ";"); }
++
++  void ldmatrix_x4(int r0, int r1, int r2, int r3, int smem_r, bool trans = false) {
++    line(std::string("ldmatrix.sync.aligned.m8n8.x4.") + (trans ? "trans." : "") +
++         "shared.b16 {" + r(r0) + ", " + r(r1) + ", " + r(r2) + ", " + r(r3) + "}, [" + r(smem_r) + "];");
++  }
++
++  void ldmatrix_x2(int r0, int r1, int smem_r, bool trans = false) {
++    line(std::string("ldmatrix.sync.aligned.m8n8.x2.") + (trans ? "trans." : "") +
++         "shared.b16 {" + r(r0) + ", " + r(r1) + "}, [" + r(smem_r) + "];");
++  }
++
++  // Strictly FP32 accumulate for f16/bf16 (never silently downgrades precision).
++  void mma_m16n8k16(int d0, int d1, int d2, int d3, int a0, int a1, int a2, int a3,
++                    int b0, int b1, int c0, int c1, int c2, int c3, DType ab_dtype) {
++    const char* ty = (ab_dtype == DType::bf16) ? "bf16" : "f16";
++    line(std::string("mma.sync.aligned.m16n8k16.row.col.f32.") + ty + "." + ty + ".f32 {" +
++         f(d0) + ", " + f(d1) + ", " + f(d2) + ", " + f(d3) + "}, {" +
++         r(a0) + ", " + r(a1) + ", " + r(a2) + ", " + r(a3) + "}, {" +
++         r(b0) + ", " + r(b1) + "}, {" +
++         f(c0) + ", " + f(c1) + ", " + f(c2) + ", " + f(c3) + "};");
++  }
++
++  // TF32 Tensor Core MMA (strictly FP32 accumulate) when f32 storage + HardwareProfile::CudaInfo::tf32.
++  void mma_m16n8k8_tf32(int d0, int d1, int d2, int d3, int a0, int a1, int a2, int a3,
++                        int b0, int b1, int c0, int c1, int c2, int c3) {
++    line("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {" +
++         f(d0) + ", " + f(d1) + ", " + f(d2) + ", " + f(d3) + "}, {" +
++         r(a0) + ", " + r(a1) + ", " + r(a2) + ", " + r(a3) + "}, {" +
++         r(b0) + ", " + r(b1) + "}, {" +
++         f(c0) + ", " + f(c1) + ", " + f(c2) + ", " + f(c3) + "};");
++  }
++
++ private:
++  std::string header_;
++  std::string body_;
++  int n_pred_ = 0, n_u32_ = 0, n_u64_ = 0, n_f32_ = 0, n_lbl_ = 0;
++};
++
++PtxKernel lower_ptx(const ScheduledKernel& scheduled, const common::HardwareProfile& hw, DType storage);
++PtxKernel lower_split_k_reduce_ptx(std::size_t split_k, std::size_t elems,
++                                   const common::HardwareProfile& hw, DType storage);
++#ifndef TILEFUSION_PTX_STANDALONE
++PtxKernel lower_external_ptx(const ExternalOp& op, const common::HardwareProfile& hw);
++#endif
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_epilogue.cpp b/host/backends/cuda/ptx/ptx_epilogue.cpp
+new file mode 100644
+index 0000000..67a3508
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_epilogue.cpp
+@@ -0,0 +1,158 @@
++#include "ptx_emitter.hpp"
++
++#include <string>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++void emit_div_rem_const(PtxEmitter& e, int val_r, std::size_t c, int& out_q, int& out_r);
++int emit_ptr_add(PtxEmitter& e, int base_rd, int elem_off_r, std::size_t elem_bytes);
++
++// Direct MMA accumulator store (used when chunked SMEM epilogue is unavailable or split-k f32).
++void emit_mma_direct_store(PtxEmitter& e, const gpu::WarpTiling& wt, int gmem_base_rd, int batch_r,
++                           int row_base_r, int col_base_r, std::size_t global_rows, std::size_t global_cols,
++                           const gpu::TileReg& val, DType dst_dtype,
++                           int warp_m_base_r, int warp_n_base_r, int lane_r) {
++  const std::size_t eb = PtxEmitter::elem_bytes(dst_dtype);
++  const bool pack2 = (eb == 2) && (global_cols % 2 == 0);
++  const std::string cvt2 = (dst_dtype == DType::bf16) ? "cvt.rn.bf16x2.f32 " : "cvt.rn.f16x2.f32 ";
++  int ldiv4 = e.alloc_r(), lmod4 = e.alloc_r(), c0_lane = e.alloc_r();
++  e.line("shr.u32 " + e.r(ldiv4) + ", " + e.r(lane_r) + ", 2;");
++  e.line("and.b32 " + e.r(lmod4) + ", " + e.r(lane_r) + ", 3;");
++  e.line("shl.b32 " + e.r(c0_lane) + ", " + e.r(lmod4) + ", 1;");
++
++  for (int im = 0; im < wt.wm_tiles; ++im) {
++    for (int in = 0; in < wt.wn_tiles; ++in) {
++      const std::size_t base = static_cast<std::size_t>((im * wt.wn_tiles + in) * 4);
++      int gc = e.alloc_r();
++      e.line("add.u32 " + e.r(gc) + ", " + e.r(col_base_r) + ", " + e.r(warp_n_base_r) + ";");
++      e.line("add.u32 " + e.r(gc) + ", " + e.r(gc) + ", " + e.r(c0_lane) + ";");
++      if (in > 0) e.line("add.u32 " + e.r(gc) + ", " + e.r(gc) + ", " + std::to_string(in * 8) + ";");
++      int p_c = e.alloc_p();
++      e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(gc) + ", " + std::to_string(global_cols) + ";");
++
++      for (int half = 0; half < 2; ++half) {
++        int gr = e.alloc_r(), p_r = e.alloc_p(), p_ok = e.alloc_p(), g_off = e.alloc_r();
++        e.line("add.u32 " + e.r(gr) + ", " + e.r(row_base_r) + ", " + e.r(warp_m_base_r) + ";");
++        e.line("add.u32 " + e.r(gr) + ", " + e.r(gr) + ", " + e.r(ldiv4) + ";");
++        const int roff = im * 16 + half * 8;
++        if (roff > 0) e.line("add.u32 " + e.r(gr) + ", " + e.r(gr) + ", " + std::to_string(roff) + ";");
++        e.line("setp.lt.u32 " + e.p(p_r) + ", " + e.r(gr) + ", " + std::to_string(global_rows) + ";");
++        e.line("and.pred " + e.p(p_ok) + ", " + e.p(p_r) + ", " + e.p(p_c) + ";");
++        e.line("mad.lo.u32 " + e.r(g_off) + ", " + e.r(gr) + ", " + std::to_string(global_cols) + ", " + e.r(gc) + ";");
++        if (batch_r >= 0) e.line("mad.lo.u32 " + e.r(g_off) + ", " + e.r(batch_r) + ", " + std::to_string(global_rows * global_cols) + ", " + e.r(g_off) + ";");
++        int ptr = emit_ptr_add(e, gmem_base_rd, g_off, eb);
++        const int f0 = val.regs[base + half * 2], f1 = val.regs[base + half * 2 + 1];
++        if (dst_dtype == DType::f32) {
++          e.line("@" + e.p(p_ok) + " st.global.v2.f32 [" + e.rd(ptr) + "], {" + e.f(f0) + ", " + e.f(f1) + "};");
++        } else if (pack2) {
++          int pk = e.alloc_r();
++          e.line(cvt2 + e.r(pk) + ", " + e.f(f1) + ", " + e.f(f0) + ";");
++          e.line("@" + e.p(p_ok) + " st.global.b32 [" + e.rd(ptr) + "], " + e.r(pk) + ";");
++        } else {
++          int b0 = e.alloc_r();
++          e.line(std::string(dst_dtype == DType::bf16 ? "cvt.rn.bf16.f32 " : "cvt.rn.f16.f32 ") + e.r(b0) + ", " + e.f(f0) + ";");
++          e.line("@" + e.p(p_ok) + " st.global.u16 [" + e.rd(ptr) + "], " + e.r(b0) + ";");
++        }
++      }
++    }
++  }
++}
++
++// Row-chunked 128-bit coalesced epilogue via released SMEM ring-buffer (STG.E.128, zero extra SMEM).
++void emit_mma_chunked_smem_store(PtxEmitter& e, const gpu::LowerPlan& plan, int smem_base_r,
++                                 int gmem_base_rd, int batch_r, int row_base_r, int col_base_r,
++                                 std::size_t global_rows, std::size_t global_cols,
++                                 const gpu::TileReg& val, DType dst_dtype,
++                                 int warp_m_base_r, int warp_n_base_r, int lane_r, int tid_r) {
++  const std::size_t eb = PtxEmitter::elem_bytes(dst_dtype);
++  const std::size_t epc = plan.vec_bytes / eb;  // 8 for f16/bf16, 4 for f32
++  if (global_cols % epc != 0 || plan.bn % epc != 0) {
++    emit_mma_direct_store(e, plan.wt, gmem_base_rd, batch_r, row_base_r, col_base_r, global_rows,
++                          global_cols, val, dst_dtype, warp_m_base_r, warp_n_base_r, lane_r);
++    return;
++  }
++  const int num_threads = plan.num_warps * plan.warp_size;
++  const std::size_t chunk_rows = plan.epilogue_chunk_rows;
++  const std::size_t row_bytes = plan.bn * eb;
++  const std::size_t cpr = plan.bn / epc;
++  const std::size_t total_chunks = chunk_rows * cpr;
++  const std::size_t iters = (total_chunks + num_threads - 1) / num_threads;
++  const std::string cvt2 = (dst_dtype == DType::bf16) ? "cvt.rn.bf16x2.f32 " : "cvt.rn.f16x2.f32 ";
++
++  int ep_base = e.alloc_r();
++  e.line("add.u32 " + e.r(ep_base) + ", " + e.r(smem_base_r) + ", " + std::to_string(plan.scratch_smem_offset) + ";");
++  int ldiv4 = e.alloc_r(), lmod4 = e.alloc_r(), c0_lane = e.alloc_r();
++  e.line("shr.u32 " + e.r(ldiv4) + ", " + e.r(lane_r) + ", 2;");
++  e.line("and.b32 " + e.r(lmod4) + ", " + e.r(lane_r) + ", 3;");
++  e.line("shl.b32 " + e.r(c0_lane) + ", " + e.r(lmod4) + ", 1;");
++
++  for (int wm_grp = 0; wm_grp < plan.wt.warps_m; ++wm_grp) {
++    for (int im = 0; im < plan.wt.wm_tiles; ++im) {
++      const std::size_t chunk_row_off = static_cast<std::size_t>(wm_grp * plan.wt.warp_m + im * 16);
++      e.bar_sync();
++      int p_my_grp = e.alloc_p();
++      e.line("setp.eq.u32 " + e.p(p_my_grp) + ", " + e.r(warp_m_base_r) + ", " + std::to_string(wm_grp * plan.wt.warp_m) + ";");
++      int lbl_after_sts = e.alloc_label();
++      e.br_if(p_my_grp, lbl_after_sts, true);
++      for (int in = 0; in < plan.wt.wn_tiles; ++in) {
++        const std::size_t base = static_cast<std::size_t>((im * plan.wt.wn_tiles + in) * 4);
++        int lc = e.alloc_r();
++        e.line("add.u32 " + e.r(lc) + ", " + e.r(warp_n_base_r) + ", " + e.r(c0_lane) + ";");
++        if (in > 0) e.line("add.u32 " + e.r(lc) + ", " + e.r(lc) + ", " + std::to_string(in * 8) + ";");
++        for (int half = 0; half < 2; ++half) {
++          int lr = ldiv4;
++          if (half == 1) { lr = e.alloc_r(); e.line("add.u32 " + e.r(lr) + ", " + e.r(ldiv4) + ", 8;"); }
++          int soff = e.alloc_r(), sptr = e.alloc_r(), cbytes = e.alloc_r();
++          e.line("mul.lo.u32 " + e.r(cbytes) + ", " + e.r(lc) + ", " + std::to_string(eb) + ";");
++          e.line("mad.lo.u32 " + e.r(soff) + ", " + e.r(lr) + ", " + std::to_string(row_bytes) + ", " + e.r(cbytes) + ";");
++          e.line("add.u32 " + e.r(sptr) + ", " + e.r(ep_base) + ", " + e.r(soff) + ";");
++          const int f0 = val.regs[base + half * 2], f1 = val.regs[base + half * 2 + 1];
++          if (dst_dtype == DType::f32) {
++            e.line("st.shared.v2.f32 [" + e.r(sptr) + "], {" + e.f(f0) + ", " + e.f(f1) + "};");
++          } else {
++            int pk = e.alloc_r();
++            e.line(cvt2 + e.r(pk) + ", " + e.f(f1) + ", " + e.f(f0) + ";");
++            e.line("st.shared.b32 [" + e.r(sptr) + "], " + e.r(pk) + ";");
++          }
++        }
++      }
++      e.label(lbl_after_sts);
++      e.bar_sync();
++
++      for (std::size_t it = 0; it < iters; ++it) {
++        int idx = e.alloc_r();
++        if (it == 0) e.line("mov.u32 " + e.r(idx) + ", " + e.r(tid_r) + ";");
++        else e.line("add.u32 " + e.r(idx) + ", " + e.r(tid_r) + ", " + std::to_string(it * num_threads) + ";");
++        int lbl_skip = e.alloc_label();
++        if (total_chunks % num_threads != 0 && it + 1 == iters) {
++          int p_a = e.alloc_p();
++          e.line("setp.lt.u32 " + e.p(p_a) + ", " + e.r(idx) + ", " + std::to_string(total_chunks) + ";");
++          e.br_if(p_a, lbl_skip, true);
++        }
++        int lr = -1, lc_chk = -1;
++        emit_div_rem_const(e, idx, cpr, lr, lc_chk);
++        int soff = e.alloc_r(), sptr = e.alloc_r(), cbytes = e.alloc_r();
++        e.line("shl.b32 " + e.r(cbytes) + ", " + e.r(lc_chk) + ", 4;");
++        e.line("mad.lo.u32 " + e.r(soff) + ", " + e.r(lr) + ", " + std::to_string(row_bytes) + ", " + e.r(cbytes) + ";");
++        e.line("add.u32 " + e.r(sptr) + ", " + e.r(ep_base) + ", " + e.r(soff) + ";");
++        int v0 = e.alloc_r(), v1 = e.alloc_r(), v2 = e.alloc_r(), v3 = e.alloc_r();
++        e.line("ld.shared.v4.b32 {" + e.r(v0) + ", " + e.r(v1) + ", " + e.r(v2) + ", " + e.r(v3) + "}, [" + e.r(sptr) + "];");
++
++        int gr = e.alloc_r(), gc = e.alloc_r(), p_r = e.alloc_p(), p_c = e.alloc_p(), p_ok = e.alloc_p(), g_off = e.alloc_r();
++        e.line("add.u32 " + e.r(gr) + ", " + e.r(row_base_r) + ", " + e.r(lr) + ";");
++        if (chunk_row_off > 0) e.line("add.u32 " + e.r(gr) + ", " + e.r(gr) + ", " + std::to_string(chunk_row_off) + ";");
++        e.line("mad.lo.u32 " + e.r(gc) + ", " + e.r(lc_chk) + ", " + std::to_string(epc) + ", " + e.r(col_base_r) + ";");
++        e.line("setp.lt.u32 " + e.p(p_r) + ", " + e.r(gr) + ", " + std::to_string(global_rows) + ";");
++        e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(gc) + ", " + std::to_string(global_cols) + ";");
++        e.line("and.pred " + e.p(p_ok) + ", " + e.p(p_r) + ", " + e.p(p_c) + ";");
++        e.line("mad.lo.u32 " + e.r(g_off) + ", " + e.r(gr) + ", " + std::to_string(global_cols) + ", " + e.r(gc) + ";");
++        if (batch_r >= 0) e.line("mad.lo.u32 " + e.r(g_off) + ", " + e.r(batch_r) + ", " + std::to_string(global_rows * global_cols) + ", " + e.r(g_off) + ";");
++        int gptr = emit_ptr_add(e, gmem_base_rd, g_off, eb);
++        e.line("@" + e.p(p_ok) + " st.global.v4.b32 [" + e.rd(gptr) + "], {" + e.r(v0) + ", " + e.r(v1) + ", " + e.r(v2) + ", " + e.r(v3) + "};");
++        if (total_chunks % num_threads != 0 && it + 1 == iters) e.label(lbl_skip);
++      }
++    }
++  }
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_extern.cpp b/host/backends/cuda/ptx/ptx_extern.cpp
+new file mode 100644
+index 0000000..3c87d5f
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_extern.cpp
+@@ -0,0 +1,195 @@
++#include "ptx_emitter.hpp"
++
++#ifndef TILEFUSION_PTX_STANDALONE
++#include <algorithm>
++#include <stdexcept>
++#include <string>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++int emit_ptr_add(PtxEmitter& e, int base_rd, int elem_off_r, std::size_t elem_bytes);
++
++namespace {
++
++int pick_warps(const common::HardwareProfile& hw, int desired) {
++  return std::clamp(desired, 1, static_cast<int>(std::max<std::uint32_t>(1, hw.max_warps_per_block)));
++}
++
++PtxKernel emit_argmax_rows_ptx(std::size_t m, std::size_t k, const common::HardwareProfile& hw) {
++  const int warp_sz = static_cast<int>(std::max<std::uint32_t>(1, hw.simd_vl));
++  const int warps = pick_warps(hw, 4), threads = warps * warp_sz;
++  const int smem_bytes = warps * 8;  // f32 max + s32 idx per warp
++  PtxEmitter e;
++  e.emit_header("tf_argmax_rows", *hw.cuda, threads, 0, 2, smem_bytes);
++  int p_in = e.load_param_u64(0), p_out = e.load_param_u64(1);
++  int row = e.mov_sreg("ctaid.x"), tid = e.mov_sreg("tid.x"), smem = e.smem_base_u32();
++  int best_v = e.alloc_f(), best_i = e.alloc_r(), c = e.alloc_r();
++  e.mov_f32(best_v, -3.402823466e+38f);
++  e.mov_u32(best_i, 0x7fffffffu);
++  e.line("mov.u32 " + e.r(c) + ", " + e.r(tid) + ";");
++
++  int lbl_loop = e.alloc_label(), lbl_done = e.alloc_label();
++  e.label(lbl_loop);
++  int p_in_c = e.alloc_p();
++  e.line("setp.lt.u32 " + e.p(p_in_c) + ", " + e.r(c) + ", " + std::to_string(k) + ";");
++  e.br_if(p_in_c, lbl_done, true);
++  int off = e.alloc_r(), v = e.alloc_f(), p_gt = e.alloc_p(), p_eq = e.alloc_p(), p_lt = e.alloc_p(), p_tie = e.alloc_p(), p_take = e.alloc_p();
++  e.line("mad.lo.u32 " + e.r(off) + ", " + e.r(row) + ", " + std::to_string(k) + ", " + e.r(c) + ";");
++  e.line("ld.global.f32 " + e.f(v) + ", [" + e.rd(emit_ptr_add(e, p_in, off, 4)) + "];");
++  e.line("setp.gt.f32 " + e.p(p_gt) + ", " + e.f(v) + ", " + e.f(best_v) + ";");
++  e.line("setp.eq.f32 " + e.p(p_eq) + ", " + e.f(v) + ", " + e.f(best_v) + ";");
++  e.line("setp.lt.s32 " + e.p(p_lt) + ", " + e.r(c) + ", " + e.r(best_i) + ";");
++  e.line("and.pred " + e.p(p_tie) + ", " + e.p(p_eq) + ", " + e.p(p_lt) + ";");
++  e.line("or.pred " + e.p(p_take) + ", " + e.p(p_gt) + ", " + e.p(p_tie) + ";");
++  e.line("selp.f32 " + e.f(best_v) + ", " + e.f(v) + ", " + e.f(best_v) + ", " + e.p(p_take) + ";");
++  e.line("selp.s32 " + e.r(best_i) + ", " + e.r(c) + ", " + e.r(best_i) + ", " + e.p(p_take) + ";");
++  e.line("add.u32 " + e.r(c) + ", " + e.r(c) + ", " + std::to_string(threads) + ";");
++  e.br(lbl_loop);
++  e.label(lbl_done);
++
++  for (int sh = warp_sz / 2; sh >= 1; sh /= 2) {
++    int pv = e.alloc_f(), pi = e.alloc_r(), pg = e.alloc_p(), pe = e.alloc_p(), pl = e.alloc_p(), pt = e.alloc_p(), pk = e.alloc_p();
++    e.line("shfl.sync.bfly.b32 " + e.f(pv) + ", " + e.f(best_v) + ", " + std::to_string(sh) + ", 0x1f, 0xffffffff;");
++    e.line("shfl.sync.bfly.b32 " + e.r(pi) + ", " + e.r(best_i) + ", " + std::to_string(sh) + ", 0x1f, 0xffffffff;");
++    e.line("setp.gt.f32 " + e.p(pg) + ", " + e.f(pv) + ", " + e.f(best_v) + ";");
++    e.line("setp.eq.f32 " + e.p(pe) + ", " + e.f(pv) + ", " + e.f(best_v) + ";");
++    e.line("setp.lt.s32 " + e.p(pl) + ", " + e.r(pi) + ", " + e.r(best_i) + ";");
++    e.line("and.pred " + e.p(pt) + ", " + e.p(pe) + ", " + e.p(pl) + ";");
++    e.line("or.pred " + e.p(pk) + ", " + e.p(pg) + ", " + e.p(pt) + ";");
++    e.line("selp.f32 " + e.f(best_v) + ", " + e.f(pv) + ", " + e.f(best_v) + ", " + e.p(pk) + ";");
++    e.line("selp.s32 " + e.r(best_i) + ", " + e.r(pi) + ", " + e.r(best_i) + ", " + e.p(pk) + ";");
++  }
++  int lane = e.alloc_r(), wid = e.alloc_r(), p_l0 = e.alloc_p(), woff = e.alloc_r(), wptr = e.alloc_r();
++  e.line("and.b32 " + e.r(lane) + ", " + e.r(tid) + ", " + std::to_string(warp_sz - 1) + ";");
++  e.line("shr.u32 " + e.r(wid) + ", " + e.r(tid) + ", 5;");
++  e.line("setp.eq.u32 " + e.p(p_l0) + ", " + e.r(lane) + ", 0;");
++  e.line("shl.b32 " + e.r(woff) + ", " + e.r(wid) + ", 3;");
++  e.line("add.u32 " + e.r(wptr) + ", " + e.r(smem) + ", " + e.r(woff) + ";");
++  e.line("@" + e.p(p_l0) + " st.shared.f32 [" + e.r(wptr) + "], " + e.f(best_v) + ";");
++  e.line("@" + e.p(p_l0) + " st.shared.s32 [" + e.r(wptr) + "+4], " + e.r(best_i) + ";");
++  e.bar_sync();
++
++  int p_t0 = e.alloc_p(), lbl_exit = e.alloc_label();
++  e.line("setp.eq.u32 " + e.p(p_t0) + ", " + e.r(tid) + ", 0;");
++  e.br_if(p_t0, lbl_exit, true);
++  for (int w = 1; w < warps; ++w) {
++    int pv = e.alloc_f(), pi = e.alloc_r(), pg = e.alloc_p(), pe = e.alloc_p(), pl = e.alloc_p(), pt = e.alloc_p(), pk = e.alloc_p();
++    e.line("ld.shared.f32 " + e.f(pv) + ", [" + e.r(smem) + "+" + std::to_string(w * 8) + "];");
++    e.line("ld.shared.s32 " + e.r(pi) + ", [" + e.r(smem) + "+" + std::to_string(w * 8 + 4) + "];");
++    e.line("setp.gt.f32 " + e.p(pg) + ", " + e.f(pv) + ", " + e.f(best_v) + ";");
++    e.line("setp.eq.f32 " + e.p(pe) + ", " + e.f(pv) + ", " + e.f(best_v) + ";");
++    e.line("setp.lt.s32 " + e.p(pl) + ", " + e.r(pi) + ", " + e.r(best_i) + ";");
++    e.line("and.pred " + e.p(pt) + ", " + e.p(pe) + ", " + e.p(pl) + ";");
++    e.line("or.pred " + e.p(pk) + ", " + e.p(pg) + ", " + e.p(pt) + ";");
++    e.line("selp.f32 " + e.f(best_v) + ", " + e.f(pv) + ", " + e.f(best_v) + ", " + e.p(pk) + ";");
++    e.line("selp.s32 " + e.r(best_i) + ", " + e.r(pi) + ", " + e.r(best_i) + ", " + e.p(pk) + ";");
++  }
++  e.line("st.global.s32 [" + e.rd(emit_ptr_add(e, p_out, row, 4)) + "], " + e.r(best_i) + ";");
++  e.label(lbl_exit);
++  return {"tf_argmax_rows", e.finalize(), {static_cast<unsigned>(m), 1u, 1u}, warps, smem_bytes};
++}
++
++PtxKernel emit_row_indexed_ptx(bool scatter, std::size_t vocab, std::size_t rows, std::size_t dim,
++                               const common::HardwareProfile& hw) {
++  const int warp_sz = static_cast<int>(std::max<std::uint32_t>(1, hw.simd_vl));
++  const int warps = pick_warps(hw, 4), threads = warps * warp_sz;
++  const unsigned gy = static_cast<unsigned>((dim + threads - 1) / threads);
++  PtxEmitter e;
++  const std::string name = scatter ? "tf_scatter_add_rows" : "tf_gather_rows";
++  e.emit_header(name, *hw.cuda, threads, 0, 3, 0);
++  int p0 = e.load_param_u64(0), p1 = e.load_param_u64(1), p2 = e.load_param_u64(2);
++  int r = e.mov_sreg("ctaid.x"), by = e.mov_sreg("ctaid.y"), tid = e.mov_sreg("tid.x"), c = e.alloc_r();
++  e.line("mad.lo.u32 " + e.r(c) + ", " + e.r(by) + ", " + std::to_string(threads) + ", " + e.r(tid) + ";");
++  int p_c = e.alloc_p(), lbl_end = e.alloc_label();
++  e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(c) + ", " + std::to_string(dim) + ";");
++  e.br_if(p_c, lbl_end, true);
++  int idx = e.alloc_r(), p_ge = e.alloc_p(), p_lt = e.alloc_p(), p_v = e.alloc_p();
++  e.line("ld.global.s32 " + e.r(idx) + ", [" + e.rd(emit_ptr_add(e, p1, r, 4)) + "];");
++  e.line("setp.ge.s32 " + e.p(p_ge) + ", " + e.r(idx) + ", 0;");
++  e.line("setp.lt.s32 " + e.p(p_lt) + ", " + e.r(idx) + ", " + std::to_string(vocab) + ";");
++  e.line("and.pred " + e.p(p_v) + ", " + e.p(p_ge) + ", " + e.p(p_lt) + ";");
++  int roff = e.alloc_r(), ioff = e.alloc_r();
++  e.line("mad.lo.u32 " + e.r(roff) + ", " + e.r(r) + ", " + std::to_string(dim) + ", " + e.r(c) + ";");
++  e.line("mad.lo.s32 " + e.r(ioff) + ", " + e.r(idx) + ", " + std::to_string(dim) + ", " + e.r(c) + ";");
++  if (!scatter) {
++    int val = e.alloc_f(); e.mov_f32(val, 0.0f);
++    e.line("@" + e.p(p_v) + " ld.global.f32 " + e.f(val) + ", [" + e.rd(emit_ptr_add(e, p0, ioff, 4)) + "];");
++    e.line("st.global.f32 [" + e.rd(emit_ptr_add(e, p2, roff, 4)) + "], " + e.f(val) + ";");
++  } else {
++    int val = e.alloc_f(), old = e.alloc_f();
++    e.line("ld.global.f32 " + e.f(val) + ", [" + e.rd(emit_ptr_add(e, p0, roff, 4)) + "];");
++    e.line("@" + e.p(p_v) + " atom.global.add.f32 " + e.f(old) + ", [" + e.rd(emit_ptr_add(e, p2, ioff, 4)) + "], " + e.f(val) + ";");
++  }
++  e.label(lbl_end);
++  return {name, e.finalize(), {static_cast<unsigned>(rows), gy, 1u}, warps, 0};
++}
++
++PtxKernel emit_gather_cols_ptx(std::size_t rows, std::size_t cols, const common::HardwareProfile& hw) {
++  const int warp_sz = static_cast<int>(std::max<std::uint32_t>(1, hw.simd_vl));
++  const int warps = pick_warps(hw, 2), threads = warps * warp_sz;
++  const unsigned gx = static_cast<unsigned>((rows + threads - 1) / threads);
++  PtxEmitter e;
++  e.emit_header("tf_gather_cols", *hw.cuda, threads, 0, 3, 0);
++  int p0 = e.load_param_u64(0), p1 = e.load_param_u64(1), p2 = e.load_param_u64(2);
++  int r = e.alloc_r(), bx = e.mov_sreg("ctaid.x"), tid = e.mov_sreg("tid.x");
++  e.line("mad.lo.u32 " + e.r(r) + ", " + e.r(bx) + ", " + std::to_string(threads) + ", " + e.r(tid) + ";");
++  int p_r = e.alloc_p(), lbl_end = e.alloc_label();
++  e.line("setp.lt.u32 " + e.p(p_r) + ", " + e.r(r) + ", " + std::to_string(rows) + ";");
++  e.br_if(p_r, lbl_end, true);
++  int idx = e.alloc_r(), p_ge = e.alloc_p(), p_lt = e.alloc_p(), p_v = e.alloc_p(), off = e.alloc_r(), val = e.alloc_f();
++  e.line("ld.global.s32 " + e.r(idx) + ", [" + e.rd(emit_ptr_add(e, p1, r, 4)) + "];");
++  e.line("setp.ge.s32 " + e.p(p_ge) + ", " + e.r(idx) + ", 0;");
++  e.line("setp.lt.s32 " + e.p(p_lt) + ", " + e.r(idx) + ", " + std::to_string(cols) + ";");
++  e.line("and.pred " + e.p(p_v) + ", " + e.p(p_ge) + ", " + e.p(p_lt) + ";");
++  e.line("mad.lo.s32 " + e.r(off) + ", " + e.r(r) + ", " + std::to_string(cols) + ", " + e.r(idx) + ";");
++  e.mov_f32(val, 0.0f);
++  e.line("@" + e.p(p_v) + " ld.global.f32 " + e.f(val) + ", [" + e.rd(emit_ptr_add(e, p0, off, 4)) + "];");
++  e.line("st.global.f32 [" + e.rd(emit_ptr_add(e, p2, r, 4)) + "], " + e.f(val) + ";");
++  e.label(lbl_end);
++  return {"tf_gather_cols", e.finalize(), {gx, 1u, 1u}, warps, 0};
++}
++
++PtxKernel emit_scatter_cols_ptx(std::size_t rows, std::size_t cols, const common::HardwareProfile& hw) {
++  const int warp_sz = static_cast<int>(std::max<std::uint32_t>(1, hw.simd_vl));
++  const int warps = pick_warps(hw, 4), threads = warps * warp_sz;
++  const unsigned gy = static_cast<unsigned>((cols + threads - 1) / threads);
++  PtxEmitter e;
++  e.emit_header("tf_scatter_cols", *hw.cuda, threads, 0, 3, 0);
++  int p0 = e.load_param_u64(0), p1 = e.load_param_u64(1), p2 = e.load_param_u64(2);
++  int r = e.mov_sreg("ctaid.x"), by = e.mov_sreg("ctaid.y"), tid = e.mov_sreg("tid.x"), c = e.alloc_r();
++  e.line("mad.lo.u32 " + e.r(c) + ", " + e.r(by) + ", " + std::to_string(threads) + ", " + e.r(tid) + ";");
++  int p_c = e.alloc_p(), lbl_end = e.alloc_label();
++  e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(c) + ", " + std::to_string(cols) + ";");
++  e.br_if(p_c, lbl_end, true);
++  int sval = e.alloc_f(), idx = e.alloc_r(), p_eq = e.alloc_p(), out = e.alloc_f(), off = e.alloc_r();
++  e.line("ld.global.f32 " + e.f(sval) + ", [" + e.rd(emit_ptr_add(e, p0, r, 4)) + "];");
++  e.line("ld.global.s32 " + e.r(idx) + ", [" + e.rd(emit_ptr_add(e, p1, r, 4)) + "];");
++  e.line("setp.eq.s32 " + e.p(p_eq) + ", " + e.r(c) + ", " + e.r(idx) + ";");
++  e.line("selp.f32 " + e.f(out) + ", " + e.f(sval) + ", " + PtxEmitter::f32_hex(0.0f) + ", " + e.p(p_eq) + ";");
++  e.line("mad.lo.u32 " + e.r(off) + ", " + e.r(r) + ", " + std::to_string(cols) + ", " + e.r(c) + ";");
++  e.line("st.global.f32 [" + e.rd(emit_ptr_add(e, p2, off, 4)) + "], " + e.f(out) + ";");
++  e.label(lbl_end);
++  return {"tf_scatter_cols", e.finalize(), {static_cast<unsigned>(rows), gy, 1u}, warps, 0};
++}
++
++}  // namespace
++
++PtxKernel lower_external_ptx(const ExternalOp& op, const common::HardwareProfile& hw) {
++  if (!hw.cuda) throw std::runtime_error("lower_external_ptx: HardwareProfile missing CudaInfo");
++  if (op.op != Op::argmax_rows && op.dtype != DType::f32)
++    throw std::invalid_argument("CUDA external op requires f32 storage");
++  switch (op.op) {
++    case Op::argmax_rows: return emit_argmax_rows_ptx(op.input_shapes.at(0).first, op.input_shapes.at(0).second, hw);
++    case Op::gather_rows: return emit_row_indexed_ptx(false, op.input_shapes.at(0).first,
++                                                      op.input_shapes.at(1).first * op.input_shapes.at(1).second,
++                                                      op.input_shapes.at(0).second, hw);
++    case Op::scatter_add_rows: return emit_row_indexed_ptx(true, op.output_shape.first,
++                                                           op.input_shapes.at(0).first, op.input_shapes.at(0).second, hw);
++    case Op::gather_cols: return emit_gather_cols_ptx(op.input_shapes.at(0).first, op.input_shapes.at(0).second, hw);
++    case Op::scatter_cols: return emit_scatter_cols_ptx(op.output_shape.first, op.output_shape.second, hw);
++    default: throw std::invalid_argument("CUDA PTX: unsupported external op");
++  }
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
++#endif
+diff --git a/host/backends/cuda/ptx/ptx_lower.cpp b/host/backends/cuda/ptx/ptx_lower.cpp
+new file mode 100644
+index 0000000..45792a1
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_lower.cpp
+@@ -0,0 +1,274 @@
++#include "ptx_emitter.hpp"
++
++#include <algorithm>
++#include <functional>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++void emit_l2_cta_swizzle(PtxEmitter& e, int grid_m, int grid_n, int group_m, int& out_bm, int& out_bn);
++void emit_div_rem_const(PtxEmitter& e, int val_r, std::size_t c, int& out_q, int& out_r);
++int emit_ptr_add(PtxEmitter& e, int base_rd, int elem_off_r, std::size_t elem_bytes);
++void emit_cp_async_slice(PtxEmitter& e, const gpu::SwizzleLayout& smem, int smem_stage_r,
++                         int gmem_base_rd, const pce::Slice& sl, int batch_r, int row_base_r, int col_base_r,
++                         std::size_t global_rows, std::size_t global_cols, int tid_r, int num_threads);
++gpu::TileReg emit_linear_vec_load(PtxEmitter& e, int gmem_base_rd, const pce::Slice& sl, int batch_r,
++                                  int row_base_r, int col_base_r, std::size_t global_rows, std::size_t global_cols,
++                                  int tid_r, int num_threads, std::size_t vec_bytes);
++void emit_linear_vec_store(PtxEmitter& e, int gmem_base_rd, int batch_r, int row_base_r, int col_base_r,
++                           std::size_t global_rows, std::size_t global_cols, const gpu::TileReg& val,
++                           DType dst_dtype, int tid_r, int num_threads, std::size_t vec_bytes);
++gpu::TileReg emit_mma_accum_init(PtxEmitter& e, const gpu::WarpTiling& wt, std::size_t bm, std::size_t bn, float val);
++gpu::TileReg emit_preload_smem_to_packed_a(PtxEmitter& e, const gpu::WarpTiling& wt,
++                                           const gpu::TileReg& src, int warp_m_base_r, int lane_r, std::size_t mma_k);
++gpu::TileReg emit_coord_for_mma(PtxEmitter& e, const gpu::WarpTiling& wt, int axis, int base_r,
++                                const pce::Tile& tile, int warp_m_base_r, int warp_n_base_r, int lane_r);
++gpu::TileReg emit_1d_slice_for_mma(PtxEmitter& e, const gpu::WarpTiling& wt, int gmem_base_rd,
++                                   int batch_r, int row_base_r, int col_base_r,
++                                   std::size_t global_rows, std::size_t global_cols,
++                                   const pce::Slice& sl, int warp_m_base_r, int warp_n_base_r, int lane_r);
++void emit_mma_direct_store(PtxEmitter& e, const gpu::WarpTiling& wt, int gmem_base_rd, int batch_r,
++                           int row_base_r, int col_base_r, std::size_t global_rows, std::size_t global_cols,
++                           const gpu::TileReg& val, DType dst_dtype, int warp_m_base_r, int warp_n_base_r, int lane_r);
++void emit_mma_chunked_smem_store(PtxEmitter& e, const gpu::LowerPlan& plan, int smem_base_r,
++                                 int gmem_base_rd, int batch_r, int row_base_r, int col_base_r,
++                                 std::size_t global_rows, std::size_t global_cols, const gpu::TileReg& val,
++                                 DType dst_dtype, int warp_m_base_r, int warp_n_base_r, int lane_r, int tid_r);
++std::vector<gpu::TileReg> emit_payload(PtxEmitter& e, const gpu::LowerPlan& plan, const pce::Payload& payload,
++                                       const std::vector<gpu::TileReg>& args,
++                                       const std::map<std::string, std::size_t>& full_axes,
++                                       const ProblemShape& shape, int lane_r, int warp_id_r, int smem_base_r,
++                                       int warp_m_base_r, int warp_n_base_r, DType storage, bool allow_tf32);
++struct StepContext { int k_coord_r = -1; int read_stage_r = -1; std::vector<int> prefetched_ptrs; };
++void emit_reduce_pipeline(PtxEmitter& e, const gpu::LowerPlan& plan, const pce::Program& prog,
++                          const ProblemShape& shape, const std::vector<int>& base_ptrs,
++                          const std::vector<int>& grid_coords, int batch_r, int tid_r, int smem_base_r,
++                          const std::function<void(const StepContext&)>& emit_step);
++
++static std::size_t resolve_dim(const pce::Program& prog, const ProblemShape& shape, const std::string& dim) {
++  if (auto it = prog.full_axes.find(dim); it != prog.full_axes.end()) return it->second;
++  if (dim == "M") return shape.m;
++  if (dim == "N") return shape.n;
++  if (dim == "K") return shape.k;
++  return 1;
++}
++
++static int resolve_off(PtxEmitter& e, const std::optional<std::size_t>& opt,
++                       const std::vector<int>& grid_coords, int k_coord_r) {
++  if (!opt.has_value()) { int z = e.alloc_r(); e.mov_u32(z, 0); return z; }
++  return (*opt < grid_coords.size()) ? grid_coords[*opt] : k_coord_r;
++}
++
++PtxKernel lower_ptx(const ScheduledKernel& scheduled, const common::HardwareProfile& hw, DType storage) {
++  if (!hw.cuda) throw std::runtime_error("lower_ptx: HardwareProfile missing CudaInfo");
++  const auto& prog = scheduled.kernel.program();
++  const auto& shape = scheduled.shape;
++  const gpu::LowerPlan plan = gpu::build_plan(scheduled, hw, storage);
++  const bool allow_tf32 = hw.cuda->tf32;
++  const int num_threads = plan.num_warps * plan.warp_size;
++
++  std::array<unsigned, 3> grid{1u, 1u, 1u};
++  for (std::size_t i = 0; i < std::min<std::size_t>(2, prog.grid.size()); ++i) {
++    const std::size_t ext = resolve_dim(prog, shape, prog.grid[i].dim);
++    const std::size_t st = std::max<std::size_t>(1, prog.grid[i].step);
++    grid[i] = static_cast<unsigned>((ext + st - 1) / st);
++  }
++  const bool is_split_k = (plan.reduce_spec.split_k > 1);
++  grid[2] = is_split_k ? static_cast<unsigned>(plan.reduce_spec.split_k)
++                       : static_cast<unsigned>(std::max<std::size_t>(1, shape.batch));
++  if (!grid[0] || !grid[1] || !grid[2]) return {};
++
++  PtxEmitter e;
++  const std::string entry = prog.name.empty() ? "tf_kernel" : ("tf_" + prog.name);
++  e.emit_header(entry, *hw.cuda, num_threads, 0, prog.tensors.size(), static_cast<int>(plan.total_smem_bytes));
++
++  std::vector<int> base_ptrs(prog.tensors.size(), -1);
++  for (std::size_t i = 0; i < prog.tensors.size(); ++i) base_ptrs[i] = e.load_param_u64(i);
++
++  int tid_r = e.mov_sreg("tid.x");
++  int lane_r = -1, warp_id_r = -1;
++  emit_div_rem_const(e, tid_r, static_cast<std::size_t>(plan.warp_size), warp_id_r, lane_r);
++  int smem_base_r = (plan.total_smem_bytes > 0) ? e.smem_base_u32() : -1;
++
++  int wm_id = -1, wn_id = -1, warp_m_base_r = e.alloc_r(), warp_n_base_r = e.alloc_r();
++  emit_div_rem_const(e, warp_id_r, static_cast<std::size_t>(plan.wt.warps_n), wm_id, wn_id);
++  e.line("mul.lo.u32 " + e.r(warp_m_base_r) + ", " + e.r(wm_id) + ", " + std::to_string(plan.wt.warp_m) + ";");
++  e.line("mul.lo.u32 " + e.r(warp_n_base_r) + ", " + e.r(wn_id) + ", " + std::to_string(plan.wt.warp_n) + ";");
++
++  std::vector<int> grid_coords(prog.grid.size(), -1);
++  if (plan.use_cta_swizzle && prog.grid.size() >= 2) {
++    int bm_id = -1, bn_id = -1;
++    emit_l2_cta_swizzle(e, static_cast<int>(grid[0]), static_cast<int>(grid[1]), plan.l2_group_m, bm_id, bn_id);
++    grid_coords[0] = e.alloc_r(); grid_coords[1] = e.alloc_r();
++    e.line("mul.lo.u32 " + e.r(grid_coords[0]) + ", " + e.r(bm_id) + ", " + std::to_string(prog.grid[0].step) + ";");
++    e.line("mul.lo.u32 " + e.r(grid_coords[1]) + ", " + e.r(bn_id) + ", " + std::to_string(prog.grid[1].step) + ";");
++  } else {
++    for (std::size_t i = 0; i < prog.grid.size(); ++i) {
++      int bid = e.mov_sreg(i == 0 ? "ctaid.x" : (i == 1 ? "ctaid.y" : "ctaid.z"));
++      grid_coords[i] = e.alloc_r();
++      e.line("mul.lo.u32 " + e.r(grid_coords[i]) + ", " + e.r(bid) + ", " + std::to_string(prog.grid[i].step) + ";");
++    }
++  }
++  const int batch_r = (!is_split_k && shape.batch > 1) ? e.mov_sreg("ctaid.z") : -1;
++
++  std::unordered_map<std::size_t, std::size_t> pro_smem_map;
++  for (std::size_t i = 0; i < plan.prologue_smem.size(); ++i) pro_smem_map[plan.prologue_smem[i].binding_idx] = i;
++
++  auto eval_block = [&](const pce::Block& blk, std::vector<gpu::TileReg>& env, int k_coord_r,
++                        const std::unordered_map<std::size_t, std::pair<gpu::SwizzleLayout, int>>& pref_map) {
++    for (std::size_t bi = 0; bi < blk.bindings.size(); ++bi) {
++      const auto& b = blk.bindings[bi];
++      if (const auto* sl = std::get_if<pce::Slice>(&b)) {
++        if (auto it = pref_map.find(bi); it != pref_map.end()) {
++          gpu::TileReg tr{gpu::RegLayoutKind::swizzled_smem, sl->type};
++          tr.smem = it->second.first; tr.smem_ptr_r = it->second.second;
++          env.push_back(std::move(tr));
++        } else {
++          const auto& tens = prog.tensors[sl->tensor];
++          const std::size_t gr = resolve_dim(prog, shape, tens.shape[0]);
++          const std::size_t gc = resolve_dim(prog, shape, tens.shape[1]);
++          int r_r = resolve_off(e, sl->offsets[0], grid_coords, k_coord_r);
++          int c_r = resolve_off(e, sl->offsets[1], grid_coords, k_coord_r);
++          if (plan.has_dot && (sl->type.shape[0] == 1 || sl->type.shape[1] == 1))
++            env.push_back(emit_1d_slice_for_mma(e, plan.wt, base_ptrs[sl->tensor], batch_r, r_r, c_r, gr, gc,
++                                                *sl, warp_m_base_r, warp_n_base_r, lane_r));
++          else
++            env.push_back(emit_linear_vec_load(e, base_ptrs[sl->tensor], *sl, batch_r, r_r, c_r, gr, gc,
++                                               tid_r, num_threads, plan.vec_bytes));
++        }
++      } else if (const auto* crd = std::get_if<pce::Coord>(&b)) {
++        int base_r = resolve_off(e, crd->coord, grid_coords, k_coord_r);
++        int axis = (crd->type.shape[0] > 1) ? 0 : 1;
++        env.push_back(emit_coord_for_mma(e, plan.wt, axis, base_r, crd->type, warp_m_base_r, warp_n_base_r, lane_r));
++      } else if (const auto* call = std::get_if<pce::Call>(&b)) {
++        std::vector<gpu::TileReg> cargs;
++        cargs.reserve(call->args.size());
++        for (std::size_t a : call->args) cargs.push_back(env[a]);
++        auto outs = emit_payload(e, plan, prog.payloads[call->payload], cargs, prog.full_axes, shape,
++                                 lane_r, warp_id_r, smem_base_r, warp_m_base_r, warp_n_base_r, storage, allow_tf32);
++        for (auto& o : outs) env.push_back(std::move(o));
++      }
++    }
++  };
++
++  // 1. Prologue (prefetch persistent dot tiles into SMEM, optionally preload into regs).
++  std::unordered_map<std::size_t, std::pair<gpu::SwizzleLayout, int>> pro_pref;
++  for (const auto& ps : plan.prologue_smem) {
++    const auto& sl = *ps.slice;
++    const auto& tens = prog.tensors[sl.tensor];
++    int sp = e.alloc_r();
++    e.line("add.u32 " + e.r(sp) + ", " + e.r(smem_base_r) + ", " + std::to_string(ps.layout.base_offset) + ";");
++    emit_cp_async_slice(e, ps.layout, sp, base_ptrs[sl.tensor], sl, batch_r,
++                        resolve_off(e, sl.offsets[0], grid_coords, -1),
++                        resolve_off(e, sl.offsets[1], grid_coords, -1),
++                        resolve_dim(prog, shape, tens.shape[0]), resolve_dim(prog, shape, tens.shape[1]),
++                        tid_r, num_threads);
++    pro_pref[ps.binding_idx] = {ps.layout, sp};
++  }
++  if (!plan.prologue_smem.empty()) { e.cp_async_commit(); e.cp_async_wait(0); e.bar_sync(); }
++
++  std::vector<gpu::TileReg> env;
++  eval_block(prog.prologue, env, -1, pro_pref);
++  for (const auto& ps : plan.prologue_smem) {
++    if (ps.keep_in_regs && ps.binding_idx < env.size())
++      env[ps.binding_idx] = emit_preload_smem_to_packed_a(e, plan.wt, env[ps.binding_idx], warp_m_base_r, lane_r, plan.mma_k);
++  }
++
++  // 2. Reduction loop (if present).
++  if (prog.reduce) {
++    const std::size_t state_off = env.size();
++    for (const auto& init : prog.reduce->inits) {
++      if (plan.has_dot && init.tile.shape[0] > 1 && init.tile.shape[1] > 1) {
++        env.push_back(emit_mma_accum_init(e, plan.wt, init.tile.shape[0], init.tile.shape[1], init.value));
++      } else if (plan.has_dot && init.tile.shape[0] > 1 && init.tile.shape[1] == 1) {
++        gpu::TileReg rv{gpu::RegLayoutKind::mma_row_vec, init.tile, {}, plan.wt.wm_tiles, 1};
++        for (int i = 0; i < plan.wt.wm_tiles * 2; ++i) { int r = e.alloc_f(); e.mov_f32(r, init.value); rv.regs.push_back(r); }
++        env.push_back(std::move(rv));
++      } else {
++        int r = e.alloc_f(); e.mov_f32(r, init.value);
++        env.push_back({gpu::RegLayoutKind::scalar, init.tile, {r}});
++      }
++    }
++    emit_reduce_pipeline(e, plan, prog, shape, base_ptrs, grid_coords, batch_r, tid_r, smem_base_r,
++                         [&](const StepContext& ctx) {
++      std::unordered_map<std::size_t, std::pair<gpu::SwizzleLayout, int>> sp_map;
++      for (std::size_t i = 0; i < plan.prefetch_slices.size(); ++i)
++        sp_map[plan.prefetch_slices[i].binding_idx] = {plan.prefetch_slices[i].layout, ctx.prefetched_ptrs[i]};
++      std::vector<gpu::TileReg> step_env = env;
++      eval_block(prog.reduce->step, step_env, ctx.k_coord_r, sp_map);
++      for (std::size_t si = 0; si < prog.reduce->inits.size(); ++si) {
++        const auto& src = step_env[prog.reduce->step.results[si]];
++        auto& dst = env[state_off + si];
++        for (std::size_t r = 0; r < dst.regs.size(); ++r)
++          if (dst.regs[r] != src.regs[r]) e.line("mov.f32 " + e.f(dst.regs[r]) + ", " + e.f(src.regs[r]) + ";");
++      }
++    });
++  }
++
++  // 3. Body + Epilogue Stores (outputs are the last prog.stores.size() tensors in prog.tensors).
++  eval_block(prog.body, env, -1, {});
++  const std::size_t out_base = prog.tensors.size() - prog.stores.size();
++  const int split_z_r = is_split_k ? e.mov_sreg("ctaid.z") : batch_r;
++  for (std::size_t si = 0; si < prog.stores.size(); ++si) {
++    const auto& st = prog.stores[si];
++    const auto& tens = prog.tensors[out_base + si];
++    const DType dst_dt = is_split_k ? DType::f32 : tens.dtype;
++    const std::size_t gr = resolve_dim(prog, shape, tens.shape[0]);
++    const std::size_t gc = resolve_dim(prog, shape, tens.shape[1]);
++    int r_r = resolve_off(e, st.offsets[0], grid_coords, -1);
++    int c_r = resolve_off(e, st.offsets[1], grid_coords, -1);
++    const auto& val = env[st.value];
++    if (val.layout == gpu::RegLayoutKind::mma_accum) {
++      if (plan.use_chunked_epilogue && dst_dt == storage)
++        emit_mma_chunked_smem_store(e, plan, smem_base_r, base_ptrs[out_base + si], split_z_r, r_r, c_r,
++                                    gr, gc, val, dst_dt, warp_m_base_r, warp_n_base_r, lane_r, tid_r);
++      else
++        emit_mma_direct_store(e, plan.wt, base_ptrs[out_base + si], split_z_r, r_r, c_r,
++                              gr, gc, val, dst_dt, warp_m_base_r, warp_n_base_r, lane_r);
++    } else {
++      emit_linear_vec_store(e, base_ptrs[out_base + si], split_z_r, r_r, c_r,
++                            gr, gc, val, dst_dt, tid_r, num_threads, plan.vec_bytes);
++    }
++  }
++  return {entry, e.finalize(), grid, plan.num_warps, static_cast<int>(plan.total_smem_bytes)};
++}
++
++PtxKernel lower_split_k_reduce_ptx(std::size_t split_k, std::size_t elems,
++                                   const common::HardwareProfile& hw, DType storage) {
++  if (!hw.cuda || elems == 0 || split_k <= 1) return {};
++  const int warp_sz = static_cast<int>(std::max<std::uint32_t>(1, hw.simd_vl));
++  const int warps = std::min<int>(4, static_cast<int>(std::max<std::uint32_t>(1, hw.max_warps_per_block)));
++  const int threads = warps * warp_sz;
++  const unsigned blocks = static_cast<unsigned>((elems + threads - 1) / threads);
++  PtxEmitter e;
++  e.emit_header("tf_split_k_reduce", *hw.cuda, threads, 0, 2, 0);
++  int p_in = e.load_param_u64(0), p_out = e.load_param_u64(1);
++  int idx = e.alloc_r(), bid = e.mov_sreg("ctaid.x"), tid = e.mov_sreg("tid.x");
++  e.line("mad.lo.u32 " + e.r(idx) + ", " + e.r(bid) + ", " + std::to_string(threads) + ", " + e.r(tid) + ";");
++  int p_ok = e.alloc_p(), lbl_end = e.alloc_label();
++  e.line("setp.lt.u32 " + e.p(p_ok) + ", " + e.r(idx) + ", " + std::to_string(elems) + ";");
++  e.br_if(p_ok, lbl_end, true);
++  int acc = e.alloc_f(); e.mov_f32(acc, 0.0f);
++  for (std::size_t s = 0; s < split_k; ++s) {
++    int off = e.alloc_r();
++    if (s == 0) e.line("mov.u32 " + e.r(off) + ", " + e.r(idx) + ";");
++    else e.line("add.u32 " + e.r(off) + ", " + e.r(idx) + ", " + std::to_string(s * elems) + ";");
++    int ptr = emit_ptr_add(e, p_in, off, 4), v = e.alloc_f();
++    e.line("ld.global.f32 " + e.f(v) + ", [" + e.rd(ptr) + "];");
++    e.line("add.f32 " + e.f(acc) + ", " + e.f(acc) + ", " + e.f(v) + ";");
++  }
++  int out_ptr = emit_ptr_add(e, p_out, idx, PtxEmitter::elem_bytes(storage));
++  if (storage == DType::f32) e.line("st.global.f32 [" + e.rd(out_ptr) + "], " + e.f(acc) + ";");
++  else {
++    int b16 = e.alloc_r();
++    e.line(std::string(storage == DType::bf16 ? "cvt.rn.bf16.f32 " : "cvt.rn.f16.f32 ") + e.r(b16) + ", " + e.f(acc) + ";");
++    e.line("st.global.u16 [" + e.rd(out_ptr) + "], " + e.r(b16) + ";");
++  }
++  e.label(lbl_end);
++  return {"tf_split_k_reduce", e.finalize(), {blocks, 1u, 1u}, warps, 0};
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_mem.cpp b/host/backends/cuda/ptx/ptx_mem.cpp
+new file mode 100644
+index 0000000..27960d3
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_mem.cpp
+@@ -0,0 +1,242 @@
++#include "ptx_emitter.hpp"
++
++#include <algorithm>
++#include <bit>
++#include <string>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++void emit_div_rem_const(PtxEmitter& e, int val_r, std::size_t c, int& out_q, int& out_r);
++int emit_view_elem_offset(PtxEmitter& e, const pce::StridedView& v, int batch_r, int row_r, int col_r,
++                          std::size_t virt_rows, std::size_t virt_cols);
++int emit_ptr_add(PtxEmitter& e, int base_rd, int elem_off_r, std::size_t elem_bytes);
++
++int emit_swizzled_smem_off(PtxEmitter& e, const gpu::SwizzleLayout& smem, int row_r, int col_chunk_r) {
++  const int mask = static_cast<int>(smem.swizzle_mask());
++  int swiz = col_chunk_r;
++  if (mask > 0) {
++    int rb = e.alloc_r(); swiz = e.alloc_r();
++    e.line("and.b32 " + e.r(rb) + ", " + e.r(row_r) + ", " + std::to_string(mask) + ";");
++    e.line("xor.b32 " + e.r(swiz) + ", " + e.r(col_chunk_r) + ", " + e.r(rb) + ";");
++  }
++  int cb = e.alloc_r(), off = e.alloc_r();
++  e.line("shl.b32 " + e.r(cb) + ", " + e.r(swiz) + ", 4;");
++  e.line("mad.lo.u32 " + e.r(off) + ", " + e.r(row_r) + ", " + std::to_string(smem.row_bytes()) + ", " + e.r(cb) + ";");
++  return off;
++}
++
++static const pce::StridedView* get_strided_view(const pce::Slice& sl) {
++  return sl.viewed ? std::get_if<pce::StridedView>(&sl.view) : nullptr;
++}
++
++static bool has_unit_inner_col_stride(const pce::Slice& sl, std::size_t epc) {
++  const auto* sv = get_strided_view(sl);
++  if (!sv || sv->contiguous_plane) return true;
++  if (sv->coupled_rc || sv->n_col == 0) return false;
++  const auto& in = sv->col_modes().back();
++  return in.stride == 1 && (static_cast<std::size_t>(in.size) % epc == 0);
++}
++
++static int emit_slice_off(PtxEmitter& e, const pce::Slice& sl, int batch_r, int gr, int gc,
++                          std::size_t rows, std::size_t cols) {
++  if (const auto* sv = get_strided_view(sl))
++    return emit_view_elem_offset(e, *sv, batch_r, gr, gc, rows, cols);
++  int off = e.alloc_r();
++  e.line("mad.lo.u32 " + e.r(off) + ", " + e.r(gr) + ", " + std::to_string(cols) + ", " + e.r(gc) + ";");
++  if (batch_r >= 0)
++    e.line("mad.lo.u32 " + e.r(off) + ", " + e.r(batch_r) + ", " + std::to_string(rows * cols) + ", " + e.r(off) + ";");
++  return off;
++}
++
++// Emit 16B cp.async.cg (or StridedView gather) from global Slice into swizzled SMEM stage.
++void emit_cp_async_slice(PtxEmitter& e, const gpu::SwizzleLayout& smem, int smem_stage_r,
++                         int gmem_base_rd, const pce::Slice& sl, int batch_r, int row_base_r, int col_base_r,
++                         std::size_t global_rows, std::size_t global_cols, int tid_r, int num_threads) {
++  const std::size_t cpr = std::max<std::size_t>(1, smem.chunks_per_row());
++  const std::size_t total = smem.rows * cpr, epc = smem.vec_bytes / smem.elem_bytes;
++  const std::size_t iters = (total + num_threads - 1) / num_threads;
++  const bool fast_16b = has_unit_inner_col_stride(sl, epc);
++  const auto* sv = get_strided_view(sl);
++
++  for (std::size_t it = 0; it < iters; ++it) {
++    int idx = e.alloc_r();
++    if (it == 0) e.line("mov.u32 " + e.r(idx) + ", " + e.r(tid_r) + ";");
++    else e.line("add.u32 " + e.r(idx) + ", " + e.r(tid_r) + ", " + std::to_string(it * num_threads) + ";");
++
++    int lbl_skip = e.alloc_label();
++    if (total % num_threads != 0 && it + 1 == iters) {
++      int p_act = e.alloc_p();
++      e.line("setp.lt.u32 " + e.p(p_act) + ", " + e.r(idx) + ", " + std::to_string(total) + ";");
++      e.br_if(p_act, lbl_skip, true);
++    }
++
++    int lr = -1, lc_chk = -1;
++    emit_div_rem_const(e, idx, cpr, lr, lc_chk);
++    int soff = emit_swizzled_smem_off(e, smem, lr, lc_chk);
++    int smem_dst = e.alloc_r();
++    e.line("add.u32 " + e.r(smem_dst) + ", " + e.r(smem_stage_r) + ", " + e.r(soff) + ";");
++
++    int gr = e.alloc_r(), gc = e.alloc_r(), p_r = e.alloc_p(), p_c = e.alloc_p(), p_ok = e.alloc_p();
++    e.line("add.u32 " + e.r(gr) + ", " + e.r(row_base_r) + ", " + e.r(lr) + ";");
++    e.line("mad.lo.u32 " + e.r(gc) + ", " + e.r(lc_chk) + ", " + std::to_string(epc) + ", " + e.r(col_base_r) + ";");
++    e.line("setp.lt.u32 " + e.p(p_r) + ", " + e.r(gr) + ", " + std::to_string(global_rows) + ";");
++    e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(gc) + ", " + std::to_string(global_cols) + ";");
++    e.line("and.pred " + e.p(p_ok) + ", " + e.p(p_r) + ", " + e.p(p_c) + ";");
++
++    if (fast_16b) {
++      int src_sz = e.alloc_r();
++      e.line("selp.u32 " + e.r(src_sz) + ", 16, 0, " + e.p(p_ok) + ";");
++      int g_ptr = emit_ptr_add(e, gmem_base_rd, emit_slice_off(e, sl, batch_r, gr, gc, global_rows, global_cols), smem.elem_bytes);
++      e.cp_async_cg_16b(smem_dst, g_ptr, src_sz);
++    } else {
++      int words[4] = {e.alloc_r(), e.alloc_r(), e.alloc_r(), e.alloc_r()};
++      for (int w = 0; w < 4; ++w) e.mov_u32(words[w], 0);
++      for (std::size_t k = 0; k < epc; ++k) {
++        int gck = (k == 0) ? gc : e.alloc_r();
++        if (k > 0) e.line("add.u32 " + e.r(gck) + ", " + e.r(gc) + ", " + std::to_string(k) + ";");
++        int g_off = sv ? emit_view_elem_offset(e, *sv, batch_r, gr, gck, global_rows, global_cols)
++                       : emit_slice_off(e, sl, batch_r, gr, gck, global_rows, global_cols);
++        int g_ptr = emit_ptr_add(e, gmem_base_rd, g_off, smem.elem_bytes);
++        if (smem.elem_bytes == 4) {
++          e.line("@" + e.p(p_ok) + " ld.global.b32 " + e.r(words[k]) + ", [" + e.rd(g_ptr) + "];");
++        } else {
++          int v16 = e.alloc_r(), wi = static_cast<int>(k / 2);
++          e.mov_u32(v16, 0);
++          e.line("@" + e.p(p_ok) + " ld.global.u16 " + e.r(v16) + ", [" + e.rd(g_ptr) + "];");
++          if (k & 1) { int sh = e.alloc_r(); e.line("shl.b32 " + e.r(sh) + ", " + e.r(v16) + ", 16;"); v16 = sh; }
++          e.line("or.b32 " + e.r(words[wi]) + ", " + e.r(words[wi]) + ", " + e.r(v16) + ";");
++        }
++      }
++      e.line("st.shared.v4.b32 [" + e.r(smem_dst) + "], {" + e.r(words[0]) + ", " + e.r(words[1]) + ", " + e.r(words[2]) + ", " + e.r(words[3]) + "};");
++    }
++    if (total % num_threads != 0 && it + 1 == iters) e.label(lbl_skip);
++  }
++}
++
++// Full 128-bit coalesced load (v4.f32 = 4xf32, v4.b32 = 8xf16/bf16) into LinearVecLayout registers.
++gpu::TileReg emit_linear_vec_load(PtxEmitter& e, int gmem_base_rd, const pce::Slice& sl, int batch_r,
++                                  int row_base_r, int col_base_r, std::size_t global_rows, std::size_t global_cols,
++                                  int tid_r, int num_threads, std::size_t vec_bytes) {
++  const auto& tile = sl.type;
++  const std::size_t eb = PtxEmitter::elem_bytes(tile.dtype);
++  const auto* sv = get_strided_view(sl);
++  const bool contig = (!sv || sv->contiguous_plane);
++  const std::size_t max_w = vec_bytes / eb;  // 8 for f16/bf16, 4 for f32
++  std::size_t vec_w = 1;
++  if (contig && tile.shape[1] % max_w == 0 && (tile.shape[0] * tile.shape[1]) / max_w >= static_cast<std::size_t>(num_threads))
++    vec_w = max_w;
++  else if (contig && tile.shape[1] % 4 == 0)
++    vec_w = 4;
++
++  const std::size_t vpt = std::max<std::size_t>(1, ((tile.shape[0] * tile.shape[1]) / vec_w + num_threads - 1) / num_threads);
++  gpu::TileReg out{gpu::RegLayoutKind::linear_vec, tile};
++
++  for (std::size_t v = 0; v < vpt; ++v) {
++    int idx = e.alloc_r(), elem = e.alloc_r();
++    if (v == 0) e.line("mov.u32 " + e.r(idx) + ", " + e.r(tid_r) + ";");
++    else e.line("add.u32 " + e.r(idx) + ", " + e.r(tid_r) + ", " + std::to_string(v * num_threads) + ";");
++    e.line("mul.lo.u32 " + e.r(elem) + ", " + e.r(idx) + ", " + std::to_string(vec_w) + ";");
++    int lr = -1, lc = -1;
++    emit_div_rem_const(e, elem, tile.shape[1], lr, lc);
++    int gr = e.alloc_r(), gc = e.alloc_r(), p_r = e.alloc_p(), p_c = e.alloc_p(), p_ok = e.alloc_p();
++    e.line("add.u32 " + e.r(gr) + ", " + e.r(row_base_r) + ", " + e.r(lr) + ";");
++    e.line("add.u32 " + e.r(gc) + ", " + e.r(col_base_r) + ", " + e.r(lc) + ";");
++    e.line("setp.lt.u32 " + e.p(p_r) + ", " + e.r(gr) + ", " + std::to_string(global_rows) + ";");
++    e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(gc) + ", " + std::to_string(global_cols) + ";");
++    e.line("and.pred " + e.p(p_ok) + ", " + e.p(p_r) + ", " + e.p(p_c) + ";");
++    int ptr = emit_ptr_add(e, gmem_base_rd, emit_slice_off(e, sl, batch_r, gr, gc, global_rows, global_cols), eb);
++
++    if (vec_w == 4 && tile.dtype == DType::f32) {
++      int f0 = e.alloc_f(), f1 = e.alloc_f(), f2 = e.alloc_f(), f3 = e.alloc_f();
++      e.mov_f32(f0, sl.pad); e.mov_f32(f1, sl.pad); e.mov_f32(f2, sl.pad); e.mov_f32(f3, sl.pad);
++      e.line("@" + e.p(p_ok) + " ld.global.v4.f32 {" + e.f(f0) + ", " + e.f(f1) + ", " + e.f(f2) + ", " + e.f(f3) + "}, [" + e.rd(ptr) + "];");
++      out.regs.insert(out.regs.end(), {f0, f1, f2, f3});
++    } else if (vec_w == 8 && eb == 2) {
++      int b[4] = {e.alloc_r(), e.alloc_r(), e.alloc_r(), e.alloc_r()};
++      for (int q : b) e.mov_u32(q, 0);
++      e.line("@" + e.p(p_ok) + " ld.global.v4.b32 {" + e.r(b[0]) + ", " + e.r(b[1]) + ", " + e.r(b[2]) + ", " + e.r(b[3]) + "}, [" + e.rd(ptr) + "];");
++      for (int q : b) {
++        int lo = e.alloc_r(), hi = e.alloc_r(), fl = e.alloc_f(), fh = e.alloc_f();
++        e.line("and.b32 " + e.r(lo) + ", " + e.r(q) + ", 0xffff;");
++        e.line("shr.u32 " + e.r(hi) + ", " + e.r(q) + ", 16;");
++        e.line("cvt.f32." + std::string(PtxEmitter::ptx_ty(tile.dtype)) + " " + e.f(fl) + ", " + e.r(lo) + ";");
++        e.line("cvt.f32." + std::string(PtxEmitter::ptx_ty(tile.dtype)) + " " + e.f(fh) + ", " + e.r(hi) + ";");
++        out.regs.insert(out.regs.end(), {fl, fh});
++      }
++    } else if (vec_w == 4 && eb == 2) {
++      int b0 = e.alloc_r(), b1 = e.alloc_r(); e.mov_u32(b0, 0); e.mov_u32(b1, 0);
++      e.line("@" + e.p(p_ok) + " ld.global.v2.b32 {" + e.r(b0) + ", " + e.r(b1) + "}, [" + e.rd(ptr) + "];");
++      for (int q : {b0, b1}) {
++        int lo = e.alloc_r(), hi = e.alloc_r(), fl = e.alloc_f(), fh = e.alloc_f();
++        e.line("and.b32 " + e.r(lo) + ", " + e.r(q) + ", 0xffff;");
++        e.line("shr.u32 " + e.r(hi) + ", " + e.r(q) + ", 16;");
++        e.line("cvt.f32." + std::string(PtxEmitter::ptx_ty(tile.dtype)) + " " + e.f(fl) + ", " + e.r(lo) + ";");
++        e.line("cvt.f32." + std::string(PtxEmitter::ptx_ty(tile.dtype)) + " " + e.f(fh) + ", " + e.r(hi) + ";");
++        out.regs.insert(out.regs.end(), {fl, fh});
++      }
++    } else {
++      int fv = e.alloc_f(); e.mov_f32(fv, sl.pad);
++      if (tile.dtype == DType::f32) e.line("@" + e.p(p_ok) + " ld.global.f32 " + e.f(fv) + ", [" + e.rd(ptr) + "];");
++      else {
++        int v16 = e.alloc_r(); e.mov_u32(v16, 0);
++        e.line("@" + e.p(p_ok) + " ld.global.u16 " + e.r(v16) + ", [" + e.rd(ptr) + "];");
++        e.line("cvt.f32." + std::string(PtxEmitter::ptx_ty(tile.dtype)) + " " + e.f(fv) + ", " + e.r(v16) + ";");
++      }
++      out.regs.push_back(fv);
++    }
++  }
++  return out;
++}
++
++// Full 128-bit coalesced store (v4.f32 = 4xf32, v4.b32 = 8xf16/bf16).
++void emit_linear_vec_store(PtxEmitter& e, int gmem_base_rd, int batch_r, int row_base_r, int col_base_r,
++                           std::size_t global_rows, std::size_t global_cols, const gpu::TileReg& val,
++                           DType dst_dtype, int tid_r, int num_threads, std::size_t vec_bytes) {
++  const std::size_t eb = PtxEmitter::elem_bytes(dst_dtype);
++  const std::size_t max_w = vec_bytes / eb;
++  std::size_t vec_w = 1;
++  if (val.type.shape[1] % max_w == 0 && val.regs.size() % max_w == 0) vec_w = max_w;
++  else if (val.type.shape[1] % 4 == 0 && val.regs.size() % 4 == 0) vec_w = 4;
++
++  const std::size_t vpt = val.regs.size() / vec_w;
++  std::string cvt2 = (dst_dtype == DType::bf16) ? "cvt.rn.bf16x2.f32 " : "cvt.rn.f16x2.f32 ";
++  for (std::size_t v = 0; v < vpt; ++v) {
++    int idx = e.alloc_r(), elem = e.alloc_r();
++    if (v == 0) e.line("mov.u32 " + e.r(idx) + ", " + e.r(tid_r) + ";");
++    else e.line("add.u32 " + e.r(idx) + ", " + e.r(tid_r) + ", " + std::to_string(v * num_threads) + ";");
++    e.line("mul.lo.u32 " + e.r(elem) + ", " + e.r(idx) + ", " + std::to_string(vec_w) + ";");
++    int lr = -1, lc = -1;
++    emit_div_rem_const(e, elem, val.type.shape[1], lr, lc);
++    int gr = e.alloc_r(), gc = e.alloc_r(), p_r = e.alloc_p(), p_c = e.alloc_p(), p_ok = e.alloc_p(), g_off = e.alloc_r();
++    e.line("add.u32 " + e.r(gr) + ", " + e.r(row_base_r) + ", " + e.r(lr) + ";");
++    e.line("add.u32 " + e.r(gc) + ", " + e.r(col_base_r) + ", " + e.r(lc) + ";");
++    e.line("setp.lt.u32 " + e.p(p_r) + ", " + e.r(gr) + ", " + std::to_string(global_rows) + ";");
++    e.line("setp.lt.u32 " + e.p(p_c) + ", " + e.r(gc) + ", " + std::to_string(global_cols) + ";");
++    e.line("and.pred " + e.p(p_ok) + ", " + e.p(p_r) + ", " + e.p(p_c) + ";");
++    e.line("mad.lo.u32 " + e.r(g_off) + ", " + e.r(gr) + ", " + std::to_string(global_cols) + ", " + e.r(gc) + ";");
++    if (batch_r >= 0) e.line("mad.lo.u32 " + e.r(g_off) + ", " + e.r(batch_r) + ", " + std::to_string(global_rows * global_cols) + ", " + e.r(g_off) + ";");
++    int ptr = emit_ptr_add(e, gmem_base_rd, g_off, eb);
++
++    if (vec_w == 4 && dst_dtype == DType::f32) {
++      e.line("@" + e.p(p_ok) + " st.global.v4.f32 [" + e.rd(ptr) + "], {" + e.f(val.regs[v * 4]) + ", " +
++             e.f(val.regs[v * 4 + 1]) + ", " + e.f(val.regs[v * 4 + 2]) + ", " + e.f(val.regs[v * 4 + 3]) + "};");
++    } else if (vec_w == 8 && eb == 2) {
++      int b[4];
++      for (int q = 0; q < 4; ++q) { b[q] = e.alloc_r(); e.line(cvt2 + e.r(b[q]) + ", " + e.f(val.regs[v * 8 + q * 2 + 1]) + ", " + e.f(val.regs[v * 8 + q * 2]) + ";"); }
++      e.line("@" + e.p(p_ok) + " st.global.v4.b32 [" + e.rd(ptr) + "], {" + e.r(b[0]) + ", " + e.r(b[1]) + ", " + e.r(b[2]) + ", " + e.r(b[3]) + "};");
++    } else if (vec_w == 4 && eb == 2) {
++      int b0 = e.alloc_r(), b1 = e.alloc_r();
++      e.line(cvt2 + e.r(b0) + ", " + e.f(val.regs[v * 4 + 1]) + ", " + e.f(val.regs[v * 4]) + ";");
++      e.line(cvt2 + e.r(b1) + ", " + e.f(val.regs[v * 4 + 3]) + ", " + e.f(val.regs[v * 4 + 2]) + ";");
++      e.line("@" + e.p(p_ok) + " st.global.v2.b32 [" + e.rd(ptr) + "], {" + e.r(b0) + ", " + e.r(b1) + "};");
++    } else if (dst_dtype == DType::f32) {
++      e.line("@" + e.p(p_ok) + " st.global.f32 [" + e.rd(ptr) + "], " + e.f(val.regs[v]) + ";");
++    } else {
++      int b0 = e.alloc_r();
++      e.line(std::string(dst_dtype == DType::bf16 ? "cvt.rn.bf16.f32 " : "cvt.rn.f16.f32 ") + e.r(b0) + ", " + e.f(val.regs[v]) + ";");
++      e.line("@" + e.p(p_ok) + " st.global.u16 [" + e.rd(ptr) + "], " + e.r(b0) + ";");
++    }
++  }
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_mma.cpp b/host/backends/cuda/ptx/ptx_mma.cpp
+new file mode 100644
+index 0000000..9da4bce
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_mma.cpp
+@@ -0,0 +1,188 @@
++#include "ptx_emitter.hpp"
++
++#include <array>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++int emit_swizzled_smem_off(PtxEmitter& e, const gpu::SwizzleLayout& smem, int row_r, int col_chunk_r);
++int emit_ptr_add(PtxEmitter& e, int base_rd, int elem_off_r, std::size_t elem_bytes);
++gpu::TileReg convert_mma_to_packed_a(PtxEmitter& e, const gpu::TileReg& p_tile, DType ab_dtype);
++
++gpu::TileReg emit_mma_accum_init(PtxEmitter& e, const gpu::WarpTiling& wt,
++                                 std::size_t bm, std::size_t bn, float val) {
++  gpu::TileReg acc{gpu::RegLayoutKind::mma_accum, pce::Tile{{bm, bn}, DType::f32}, {}, wt.wm_tiles, wt.wn_tiles};
++  acc.regs.reserve(static_cast<std::size_t>(wt.wm_tiles * wt.wn_tiles * 4));
++  for (int i = 0; i < wt.wm_tiles * wt.wn_tiles * 4; ++i) {
++    int r = e.alloc_f(); e.mov_f32(r, val); acc.regs.push_back(r);
++  }
++  return acc;
++}
++
++static int emit_ldmatrix_a_addr(PtxEmitter& e, const gpu::SwizzleLayout& smem_a,
++                                int smem_stage_r, int warp_m_base_r, int lane_r,
++                                int im, int k_step, int chunks_per_k) {
++  int lane16 = e.alloc_r(), lane_hi = e.alloc_r(), row = e.alloc_r(), col_chunk = e.alloc_r();
++  e.line("and.b32 " + e.r(lane16) + ", " + e.r(lane_r) + ", 15;");
++  e.line("shr.u32 " + e.r(lane_hi) + ", " + e.r(lane_r) + ", 4;");
++  e.line("add.u32 " + e.r(row) + ", " + e.r(warp_m_base_r) + ", " + e.r(lane16) + ";");
++  if (im > 0) e.line("add.u32 " + e.r(row) + ", " + e.r(row) + ", " + std::to_string(im * 16) + ";");
++  if (k_step > 0) e.line("add.u32 " + e.r(col_chunk) + ", " + e.r(lane_hi) + ", " + std::to_string(k_step * chunks_per_k) + ";");
++  else e.line("mov.u32 " + e.r(col_chunk) + ", " + e.r(lane_hi) + ";");
++  int off = emit_swizzled_smem_off(e, smem_a, row, col_chunk);
++  int addr = e.alloc_r();
++  e.line("add.u32 " + e.r(addr) + ", " + e.r(smem_stage_r) + ", " + e.r(off) + ";");
++  return addr;
++}
++
++static int emit_ldmatrix_b_addr(PtxEmitter& e, const gpu::SwizzleLayout& smem_b,
++                                int smem_stage_r, int warp_n_base_r, int lane_r,
++                                int in, int k_step, bool b_trans, bool pair_x4) {
++  int row = e.alloc_r(), col_chunk = e.alloc_r();
++  const int elem_shift = (smem_b.elem_bytes == 4) ? 2 : 3;
++  const int k_rows = (smem_b.elem_bytes == 4) ? 8 : 16;
++  if (!b_trans) {
++    int lane16 = e.alloc_r(), col_elem = e.alloc_r();
++    e.line("and.b32 " + e.r(lane16) + ", " + e.r(lane_r) + ", " + std::to_string(k_rows - 1) + ";");
++    if (k_step > 0) e.line("add.u32 " + e.r(row) + ", " + e.r(lane16) + ", " + std::to_string(k_step * k_rows) + ";");
++    else e.line("mov.u32 " + e.r(row) + ", " + e.r(lane16) + ";");
++    if (pair_x4) {
++      // Lanes 0..15 load col in*8; lanes 16..31 load col (in+1)*8 -> single ldmatrix.x4!
++      int lane_hi = e.alloc_r(), n_off = e.alloc_r();
++      e.line("shr.u32 " + e.r(lane_hi) + ", " + e.r(lane_r) + ", 4;");
++      e.line("shl.b32 " + e.r(n_off) + ", " + e.r(lane_hi) + ", 3;");
++      e.line("add.u32 " + e.r(col_elem) + ", " + e.r(warp_n_base_r) + ", " + e.r(n_off) + ";");
++      if (in > 0) e.line("add.u32 " + e.r(col_elem) + ", " + e.r(col_elem) + ", " + std::to_string(in * 8) + ";");
++    } else {
++      e.line("add.u32 " + e.r(col_elem) + ", " + e.r(warp_n_base_r) + ", " + std::to_string(in * 8) + ";");
++    }
++    e.line("shr.u32 " + e.r(col_chunk) + ", " + e.r(col_elem) + ", " + std::to_string(elem_shift) + ";");
++  } else {
++    int l8 = e.alloc_r(), lhi = e.alloc_r();
++    e.line("and.b32 " + e.r(l8) + ", " + e.r(lane_r) + ", 7;");
++    e.line("shr.u32 " + e.r(lhi) + ", " + e.r(lane_r) + ", 3;");
++    int k_hi = e.alloc_r();
++    e.line("and.b32 " + e.r(k_hi) + ", " + e.r(lhi) + ", 1;");
++    if (pair_x4) {
++      int n_hi = e.alloc_r(), n_off = e.alloc_r();
++      e.line("shr.u32 " + e.r(n_hi) + ", " + e.r(lane_r) + ", 4;");
++      e.line("shl.b32 " + e.r(n_off) + ", " + e.r(n_hi) + ", 3;");
++      e.line("add.u32 " + e.r(row) + ", " + e.r(warp_n_base_r) + ", " + e.r(l8) + ";");
++      e.line("add.u32 " + e.r(row) + ", " + e.r(row) + ", " + e.r(n_off) + ";");
++    } else {
++      e.line("add.u32 " + e.r(row) + ", " + e.r(warp_n_base_r) + ", " + e.r(l8) + ";");
++    }
++    if (in > 0) e.line("add.u32 " + e.r(row) + ", " + e.r(row) + ", " + std::to_string(in * 8) + ";");
++    if (k_step > 0) e.line("add.u32 " + e.r(col_chunk) + ", " + e.r(k_hi) + ", " + std::to_string(k_step * 2) + ";");
++    else e.line("mov.u32 " + e.r(col_chunk) + ", " + e.r(k_hi) + ";");
++  }
++  int off = emit_swizzled_smem_off(e, smem_b, row, col_chunk);
++  int addr = e.alloc_r();
++  e.line("add.u32 " + e.r(addr) + ", " + e.r(smem_stage_r) + ", " + e.r(off) + ";");
++  return addr;
++}
++
++// Preload small Prologue SMEM tile (e.g. FlashAttn Q[D=64]) into MmaPackedA registers (0 LDSM in K loop!).
++gpu::TileReg emit_preload_smem_to_packed_a(PtxEmitter& e, const gpu::WarpTiling& wt,
++                                           const gpu::TileReg& src, int warp_m_base_r, int lane_r,
++                                           std::size_t mma_k) {
++  const int k_steps = std::max(1, static_cast<int>(src.type.shape[1] / mma_k));
++  gpu::TileReg out{gpu::RegLayoutKind::mma_packed_a, src.type, {}, wt.wm_tiles, k_steps};
++  out.regs.reserve(static_cast<std::size_t>(wt.wm_tiles * k_steps * 4));
++  for (int im = 0; im < wt.wm_tiles; ++im) {
++    for (int ks = 0; ks < k_steps; ++ks) {
++      int a0 = e.alloc_r(), a1 = e.alloc_r(), a2 = e.alloc_r(), a3 = e.alloc_r();
++      int addr = emit_ldmatrix_a_addr(e, src.smem, src.smem_ptr_r, warp_m_base_r, lane_r, im, ks, 2);
++      e.ldmatrix_x4(a0, a1, a2, a3, addr, false);
++      out.regs.insert(out.regs.end(), {a0, a1, a2, a3});
++    }
++  }
++  return out;
++}
++
++// Unified Op::dot lowering: strictly f32 accumulate for f16/bf16 and tf32 (when allowed).
++gpu::TileReg emit_dot(PtxEmitter& e, const gpu::WarpTiling& wt, const gpu::TileReg& a, const gpu::TileReg& b,
++                      gpu::TileReg* acc_inout, int warp_m_base_r, int warp_n_base_r, int lane_r,
++                      DType storage, bool allow_tf32) {
++  if (b.layout != gpu::RegLayoutKind::swizzled_smem)
++    throw std::runtime_error("TileFusion PTX emit_dot: RHS operand must reside in SwizzledSmem");
++  if (storage == DType::f32 && !allow_tf32)
++    throw std::runtime_error("TileFusion PTX emit_dot: IEEE f32 dot without TF32 is unsupported");
++
++  const bool is_tf32 = (storage == DType::f32);
++  const std::size_t out_m = a.type.shape[0];
++  const std::size_t out_n = b.transposed ? b.type.shape[0] : b.type.shape[1];
++  const std::size_t bk = b.transposed ? b.type.shape[1] : b.type.shape[0];
++  const int k_atom = is_tf32 ? 8 : 16;
++  const int k_steps = std::max(1, static_cast<int>(bk / k_atom));
++
++  gpu::WarpTiling eff_wt = wt;
++  eff_wt.wn_tiles = std::max(1, static_cast<int>(out_n / (wt.warps_n * 8)));
++  gpu::TileReg acc = acc_inout ? *acc_inout : emit_mma_accum_init(e, eff_wt, out_m, out_n, 0.0f);
++
++  auto issue_mma = [&](std::size_t base, int a0, int a1, int a2, int a3, int b0, int b1) {
++    if (is_tf32) e.mma_m16n8k8_tf32(acc.regs[base], acc.regs[base + 1], acc.regs[base + 2], acc.regs[base + 3],
++                                    a0, a1, a2, a3, b0, b1,
++                                    acc.regs[base], acc.regs[base + 1], acc.regs[base + 2], acc.regs[base + 3]);
++    else e.mma_m16n8k16(acc.regs[base], acc.regs[base + 1], acc.regs[base + 2], acc.regs[base + 3],
++                        a0, a1, a2, a3, b0, b1,
++                        acc.regs[base], acc.regs[base + 1], acc.regs[base + 2], acc.regs[base + 3], storage);
++  };
++
++  auto load_b_slice = [&](std::vector<std::array<int, 2>>& fb, int ks) {
++    const bool use_x4 = !is_tf32 && (eff_wt.wn_tiles % 2 == 0);
++    for (int in = 0; in < eff_wt.wn_tiles; in += (use_x4 ? 2 : 1)) {
++      int addr = emit_ldmatrix_b_addr(e, b.smem, b.smem_ptr_r, warp_n_base_r, lane_r, in, ks, b.transposed, use_x4);
++      if (use_x4) e.ldmatrix_x4(fb[in][0], fb[in][1], fb[in + 1][0], fb[in + 1][1], addr, !b.transposed);
++      else e.ldmatrix_x2(fb[in][0], fb[in][1], addr, !b.transposed);
++    }
++  };
++
++  if (a.layout == gpu::RegLayoutKind::swizzled_smem) {
++    std::vector<std::array<int, 4>> fa[2];
++    std::vector<std::array<int, 2>> fb[2];
++    for (int bk_i = 0; bk_i < 2; ++bk_i) {
++      fa[bk_i].resize(eff_wt.wm_tiles);
++      fb[bk_i].resize(eff_wt.wn_tiles);
++      for (int im = 0; im < eff_wt.wm_tiles; ++im) for (int q = 0; q < 4; ++q) fa[bk_i][im][q] = e.alloc_r();
++      for (int in = 0; in < eff_wt.wn_tiles; ++in) for (int q = 0; q < 2; ++q) fb[bk_i][in][q] = e.alloc_r();
++    }
++    auto load_k = [&](int bank, int ks) {
++      for (int im = 0; im < eff_wt.wm_tiles; ++im) {
++        int addr = emit_ldmatrix_a_addr(e, a.smem, a.smem_ptr_r, warp_m_base_r, lane_r, im, ks, 2);
++        e.ldmatrix_x4(fa[bank][im][0], fa[bank][im][1], fa[bank][im][2], fa[bank][im][3], addr, false);
++      }
++      load_b_slice(fb[bank], ks);
++    };
++    load_k(0, 0);
++    for (int ks = 0; ks < k_steps; ++ks) {
++      if (ks + 1 < k_steps) load_k((ks + 1) & 1, ks + 1);
++      int cur = ks & 1;
++      for (int im = 0; im < eff_wt.wm_tiles; ++im)
++        for (int in = 0; in < eff_wt.wn_tiles; ++in)
++          issue_mma(static_cast<std::size_t>((im * eff_wt.wn_tiles + in) * 4),
++                    fa[cur][im][0], fa[cur][im][1], fa[cur][im][2], fa[cur][im][3], fb[cur][in][0], fb[cur][in][1]);
++    }
++    return acc;
++  }
++
++  gpu::TileReg packed = (a.layout == gpu::RegLayoutKind::mma_packed_a) ? a : convert_mma_to_packed_a(e, a, storage);
++  const int p_k_steps = packed.wn_tiles;
++  std::vector<std::array<int, 2>> fb(eff_wt.wn_tiles);
++  for (int in = 0; in < eff_wt.wn_tiles; ++in) { fb[in][0] = e.alloc_r(); fb[in][1] = e.alloc_r(); }
++  for (int ks = 0; ks < p_k_steps; ++ks) {
++    load_b_slice(fb, ks);
++    for (int im = 0; im < eff_wt.wm_tiles; ++im) {
++      const std::size_t abase = static_cast<std::size_t>((im * p_k_steps + ks) * 4);
++      for (int in = 0; in < eff_wt.wn_tiles; ++in)
++        issue_mma(static_cast<std::size_t>((im * eff_wt.wn_tiles + in) * 4),
++                  packed.regs[abase], packed.regs[abase + 1], packed.regs[abase + 2], packed.regs[abase + 3],
++                  fb[in][0], fb[in][1]);
++    }
++  }
++  return acc;
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_payload.cpp b/host/backends/cuda/ptx/ptx_payload.cpp
+new file mode 100644
+index 0000000..1fec96d
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_payload.cpp
+@@ -0,0 +1,275 @@
++#include "ptx_emitter.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++gpu::TileReg emit_dot(PtxEmitter& e, const gpu::WarpTiling& wt, const gpu::TileReg& a, const gpu::TileReg& b,
++                      gpu::TileReg* acc_inout, int warp_m_base_r, int warp_n_base_r, int lane_r,
++                      DType storage, bool allow_tf32);
++
++static int emit_warp_reduce(PtxEmitter& e, int val_f, int width, bool is_max) {
++  int cur = e.alloc_f();
++  e.line("mov.f32 " + e.f(cur) + ", " + e.f(val_f) + ";");
++  for (int off = width / 2; off >= 1; off /= 2) {
++    int peer = e.alloc_f();
++    e.line("shfl.sync.bfly.b32 " + e.f(peer) + ", " + e.f(cur) + ", " + std::to_string(off) + ", 0x1f, 0xffffffff;");
++    e.line(std::string(is_max ? "max.f32 " : "add.f32 ") + e.f(cur) + ", " + e.f(cur) + ", " + e.f(peer) + ";");
++  }
++  return cur;
++}
++
++static int emit_cta_reduce(PtxEmitter& e, const gpu::LowerPlan& plan, int val_f,
++                           int lane_r, int warp_id_r, int smem_base_r, bool is_max) {
++  int wval = emit_warp_reduce(e, val_f, plan.warp_size, is_max);
++  if (plan.num_warps <= 1) return wval;
++
++  int p_l0 = e.alloc_p(), s_off = e.alloc_r(), s_ptr = e.alloc_r();
++  e.line("setp.eq.u32 " + e.p(p_l0) + ", " + e.r(lane_r) + ", 0;");
++  e.line("shl.b32 " + e.r(s_off) + ", " + e.r(warp_id_r) + ", 2;");
++  e.line("add.u32 " + e.r(s_ptr) + ", " + e.r(smem_base_r) + ", " + std::to_string(plan.scratch_smem_offset) + ";");
++  e.line("add.u32 " + e.r(s_ptr) + ", " + e.r(s_ptr) + ", " + e.r(s_off) + ";");
++  e.line("@" + e.p(p_l0) + " st.shared.f32 [" + e.r(s_ptr) + "], " + e.f(wval) + ";");
++  e.bar_sync();
++
++  int acc = e.alloc_f();
++  int base = e.alloc_r();
++  e.line("add.u32 " + e.r(base) + ", " + e.r(smem_base_r) + ", " + std::to_string(plan.scratch_smem_offset) + ";");
++  e.line("ld.shared.f32 " + e.f(acc) + ", [" + e.r(base) + "];");
++  for (int w = 1; w < plan.num_warps; ++w) {
++    int tmp = e.alloc_f();
++    e.line("ld.shared.f32 " + e.f(tmp) + ", [" + e.r(base) + "+" + std::to_string(w * 4) + "];");
++    e.line(std::string(is_max ? "max.f32 " : "add.f32 ") + e.f(acc) + ", " + e.f(acc) + ", " + e.f(tmp) + ";");
++  }
++  e.bar_sync();
++  return acc;
++}
++
++static int fetch_operand_reg(const gpu::TileReg& src, const gpu::TileReg& dst, std::size_t idx) {
++  if (src.layout == gpu::RegLayoutKind::scalar || src.regs.size() == 1) return src.regs[0];
++  if (src.regs.size() == dst.regs.size()) return src.regs[idx];
++  if (dst.layout == gpu::RegLayoutKind::mma_accum) {
++    const std::size_t q = idx & 3;
++    const std::size_t tile_id = idx >> 2;
++    const std::size_t im = tile_id / static_cast<std::size_t>(dst.wn_tiles);
++    const std::size_t in = tile_id % static_cast<std::size_t>(dst.wn_tiles);
++    if (src.layout == gpu::RegLayoutKind::mma_row_vec) return src.regs[im * 2 + (q >> 1)];
++    if (src.layout == gpu::RegLayoutKind::mma_col_vec) return src.regs[in * 2 + (q & 1)];
++  }
++  return src.regs[idx % src.regs.size()];
++}
++
++static gpu::TileReg pick_template(const gpu::TileReg& a, const gpu::TileReg& b, const pce::Tile& out_ty) {
++  if (a.layout == gpu::RegLayoutKind::mma_accum) return {a.layout, out_ty, {}, a.wm_tiles, a.wn_tiles};
++  if (b.layout == gpu::RegLayoutKind::mma_accum) return {b.layout, out_ty, {}, b.wm_tiles, b.wn_tiles};
++  if (a.regs.size() >= b.regs.size()) return {a.layout, out_ty, {}, a.wm_tiles, a.wn_tiles};
++  return {b.layout, out_ty, {}, b.wm_tiles, b.wn_tiles};
++}
++
++// Lower a pce::Payload with dynamic warp counts, strict f32 compute, and dot+add fusion.
++std::vector<gpu::TileReg> emit_payload(PtxEmitter& e, const gpu::LowerPlan& plan, const pce::Payload& payload,
++                                       const std::vector<gpu::TileReg>& args,
++                                       const std::map<std::string, std::size_t>& full_axes,
++                                       const ProblemShape& shape, int lane_r, int warp_id_r, int smem_base_r,
++                                       int warp_m_base_r, int warp_n_base_r, DType storage, bool allow_tf32) {
++  std::vector<gpu::TileReg> vals = args;
++  vals.reserve(args.size() + payload.ops.size());
++
++  // Detect structural `dot + add(acc, dot)` in-place accumulation to eliminate extra accumulator regs.
++  std::vector<int> dot_fused_into_add(payload.ops.size(), -1);
++  for (std::size_t i = 0; i < payload.ops.size(); ++i) {
++    if (payload.ops[i].op != pce::Op::add || payload.ops[i].args.size() != 2) continue;
++    for (int side = 0; side < 2; ++side) {
++      const std::size_t a_id = payload.ops[i].args[side];
++      const std::size_t b_id = payload.ops[i].args[1 - side];
++      if (a_id >= args.size() && payload.ops[a_id - args.size()].op == pce::Op::dot && b_id < args.size() &&
++          args[b_id].layout == gpu::RegLayoutKind::mma_accum) {
++        dot_fused_into_add[a_id - args.size()] = static_cast<int>(b_id);
++      }
++    }
++  }
++
++  for (std::size_t oi = 0; oi < payload.ops.size(); ++oi) {
++    const auto& ins = payload.ops[oi];
++    gpu::TileReg res{};
++    switch (ins.op) {
++      case pce::Op::literal: {
++        int r = e.alloc_f();
++        e.mov_f32(r, ins.literal);
++        res = {gpu::RegLayoutKind::scalar, ins.type, {r}};
++        break;
++      }
++      case pce::Op::dim_extent: {
++        std::size_t ext = 1;
++        if (auto it = full_axes.find(ins.dim); it != full_axes.end()) ext = it->second;
++        else if (ins.dim == "M") ext = shape.m;
++        else if (ins.dim == "N") ext = shape.n;
++        else if (ins.dim == "K") ext = shape.k;
++        int r = e.alloc_f();
++        e.mov_f32(r, static_cast<float>(ext));
++        res = {gpu::RegLayoutKind::scalar, ins.type, {r}};
++        break;
++      }
++      case pce::Op::transpose: {
++        res = vals[ins.args[0]];
++        res.transposed = !res.transposed;
++        std::swap(res.type.shape[0], res.type.shape[1]);
++        break;
++      }
++      case pce::Op::dot: {
++        const auto& a = vals[ins.args[0]];
++        const auto& b = vals[ins.args[1]];
++        gpu::TileReg* acc = (dot_fused_into_add[oi] >= 0) ? &vals[dot_fused_into_add[oi]] : nullptr;
++        res = emit_dot(e, plan.wt, a, b, acc, warp_m_base_r, warp_n_base_r, lane_r, storage, allow_tf32);
++        break;
++      }
++      case pce::Op::add:
++      case pce::Op::sub:
++      case pce::Op::mul:
++      case pce::Op::div: {
++        const auto& a = vals[ins.args[0]];
++        const auto& b = vals[ins.args[1]];
++        if (ins.op == pce::Op::add) {
++          for (int side = 0; side < 2; ++side) {
++            const std::size_t aid = ins.args[side];
++            if (aid >= args.size() && dot_fused_into_add[aid - args.size()] == static_cast<int>(ins.args[1 - side])) {
++              res = vals[aid];
++              goto next_op;
++            }
++          }
++        }
++        res = pick_template(a, b, ins.type);
++        const std::size_t n = std::max(a.regs.size(), b.regs.size());
++        res.regs.resize(n);
++        for (std::size_t i = 0; i < n; ++i) {
++          int ra = fetch_operand_reg(a, res, i), rb = fetch_operand_reg(b, res, i), rd = e.alloc_f();
++          if (ins.op == pce::Op::add) e.line("add.f32 " + e.f(rd) + ", " + e.f(ra) + ", " + e.f(rb) + ";");
++          else if (ins.op == pce::Op::sub) e.line("sub.f32 " + e.f(rd) + ", " + e.f(ra) + ", " + e.f(rb) + ";");
++          else if (ins.op == pce::Op::mul) e.line("mul.f32 " + e.f(rd) + ", " + e.f(ra) + ", " + e.f(rb) + ";");
++          else e.line("div.approx.f32 " + e.f(rd) + ", " + e.f(ra) + ", " + e.f(rb) + ";");
++          res.regs[i] = rd;
++        }
++        break;
++      }
++      case pce::Op::exp:
++      case pce::Op::log:
++      case pce::Op::sqrt:
++      case pce::Op::rsqrt:
++      case pce::Op::silu:
++      case pce::Op::cast: {
++        const auto& x = vals[ins.args[0]];
++        res = {x.layout, ins.type, {}, x.wm_tiles, x.wn_tiles};
++        res.regs.resize(x.regs.size());
++        for (std::size_t i = 0; i < x.regs.size(); ++i) {
++          int rx = x.regs[i], rd = e.alloc_f();
++          if (ins.op == pce::Op::cast) { e.line("mov.f32 " + e.f(rd) + ", " + e.f(rx) + ";"); }
++          else if (ins.op == pce::Op::sqrt) { e.line("sqrt.approx.f32 " + e.f(rd) + ", " + e.f(rx) + ";"); }
++          else if (ins.op == pce::Op::rsqrt) { e.line("rsqrt.approx.f32 " + e.f(rd) + ", " + e.f(rx) + ";"); }
++          else if (ins.op == pce::Op::exp) {
++            int t = e.alloc_f();
++            e.line("mul.f32 " + e.f(t) + ", " + e.f(rx) + ", " + PtxEmitter::f32_hex(1.4426950408889634f) + ";");
++            e.line("ex2.approx.f32 " + e.f(rd) + ", " + e.f(t) + ";");
++          } else if (ins.op == pce::Op::log) {
++            int t = e.alloc_f();
++            e.line("lg2.approx.f32 " + e.f(t) + ", " + e.f(rx) + ";");
++            e.line("mul.f32 " + e.f(rd) + ", " + e.f(t) + ", " + PtxEmitter::f32_hex(0.6931471805599453f) + ";");
++          } else {  // silu(x) = x / (1 + exp(-x))
++            int neg = e.alloc_f(), ex = e.alloc_f(), den = e.alloc_f(), sig = e.alloc_f();
++            e.line("mul.f32 " + e.f(neg) + ", " + e.f(rx) + ", " + PtxEmitter::f32_hex(-1.4426950408889634f) + ";");
++            e.line("ex2.approx.f32 " + e.f(ex) + ", " + e.f(neg) + ";");
++            e.line("add.f32 " + e.f(den) + ", " + e.f(ex) + ", " + PtxEmitter::f32_hex(1.0f) + ";");
++            e.line("rcp.approx.f32 " + e.f(sig) + ", " + e.f(den) + ";");
++            e.line("mul.f32 " + e.f(rd) + ", " + e.f(rx) + ", " + e.f(sig) + ";");
++          }
++          res.regs[i] = rd;
++        }
++        break;
++      }
++      case pce::Op::row_sum:
++      case pce::Op::row_max: {
++        const bool is_max = (ins.op == pce::Op::row_max);
++        const auto& x = vals[ins.args[0]];
++        if (x.layout == gpu::RegLayoutKind::mma_accum) {
++          res = {gpu::RegLayoutKind::mma_row_vec, ins.type, {}, x.wm_tiles, 1};
++          for (int im = 0; im < x.wm_tiles; ++im) {
++            for (int half = 0; half < 2; ++half) {
++              int acc = e.alloc_f();
++              e.mov_f32(acc, is_max ? -3.402823466e+38f : 0.0f);
++              for (int in = 0; in < x.wn_tiles; ++in) {
++                const std::size_t b = static_cast<std::size_t>((im * x.wn_tiles + in) * 4 + half * 2);
++                e.line(std::string(is_max ? "max.f32 " : "add.f32 ") + e.f(acc) + ", " + e.f(acc) + ", " + e.f(x.regs[b]) + ";");
++                e.line(std::string(is_max ? "max.f32 " : "add.f32 ") + e.f(acc) + ", " + e.f(acc) + ", " + e.f(x.regs[b + 1]) + ";");
++              }
++              res.regs.push_back(emit_warp_reduce(e, acc, 4, is_max));
++            }
++          }
++        } else {
++          int acc = e.alloc_f();
++          e.mov_f32(acc, is_max ? -3.402823466e+38f : 0.0f);
++          for (int rx : x.regs) e.line(std::string(is_max ? "max.f32 " : "add.f32 ") + e.f(acc) + ", " + e.f(acc) + ", " + e.f(rx) + ";");
++          res = {gpu::RegLayoutKind::scalar, ins.type, {emit_cta_reduce(e, plan, acc, lane_r, warp_id_r, smem_base_r, is_max)}};
++        }
++        break;
++      }
++      case pce::Op::ge:
++      case pce::Op::lt: {
++        const auto& a = vals[ins.args[0]], &b = vals[ins.args[1]];
++        res = pick_template(a, b, ins.type);
++        const std::size_t n = std::max(a.regs.size(), b.regs.size());
++        res.regs.resize(n);
++        for (std::size_t i = 0; i < n; ++i) {
++          int p = e.alloc_p(), rd = e.alloc_f();
++          e.line(std::string(ins.op == pce::Op::ge ? "setp.ge.f32 " : "setp.lt.f32 ") + e.p(p) + ", " +
++                 e.f(fetch_operand_reg(a, res, i)) + ", " + e.f(fetch_operand_reg(b, res, i)) + ";");
++          e.line("selp.f32 " + e.f(rd) + ", " + PtxEmitter::f32_hex(1.0f) + ", " + PtxEmitter::f32_hex(0.0f) + ", " + e.p(p) + ";");
++          res.regs[i] = rd;
++        }
++        break;
++      }
++      case pce::Op::select: {
++        const auto& cond = vals[ins.args[0]], &tval = vals[ins.args[1]], &fval = vals[ins.args[2]];
++        res = pick_template(tval, fval, ins.type);
++        if (cond.layout == gpu::RegLayoutKind::mma_accum) res = {cond.layout, ins.type, {}, cond.wm_tiles, cond.wn_tiles};
++        const std::size_t n = std::max({cond.regs.size(), tval.regs.size(), fval.regs.size()});
++        res.regs.resize(n);
++        for (std::size_t i = 0; i < n; ++i) {
++          int p = e.alloc_p(), rd = e.alloc_f();
++          e.line("setp.ne.f32 " + e.p(p) + ", " + e.f(fetch_operand_reg(cond, res, i)) + ", " + PtxEmitter::f32_hex(0.0f) + ";");
++          e.line("selp.f32 " + e.f(rd) + ", " + e.f(fetch_operand_reg(tval, res, i)) + ", " +
++                 e.f(fetch_operand_reg(fval, res, i)) + ", " + e.p(p) + ";");
++          res.regs[i] = rd;
++        }
++        break;
++      }
++      case pce::Op::left_half:
++      case pce::Op::right_half: {
++        const auto& x = vals[ins.args[0]];
++        const std::size_t half = x.regs.size() / 2;
++        const std::size_t beg = (ins.op == pce::Op::right_half) ? half : 0;
++        res = {x.layout, ins.type, {x.regs.begin() + beg, x.regs.begin() + beg + half}, x.wm_tiles, std::max(1, x.wn_tiles / 2)};
++        break;
++      }
++      case pce::Op::concat: {
++        const auto& a = vals[ins.args[0]], &b = vals[ins.args[1]];
++        res = {a.layout, ins.type, a.regs, a.wm_tiles, a.wn_tiles + b.wn_tiles};
++        res.regs.insert(res.regs.end(), b.regs.begin(), b.regs.end());
++        break;
++      }
++      default:
++        throw std::runtime_error("TileFusion PTX emit_payload: unsupported Op");
++    }
++  next_op:
++    vals.push_back(std::move(res));
++  }
++
++  std::vector<gpu::TileReg> outs;
++  outs.reserve(payload.results.size());
++  for (std::size_t r : payload.results) outs.push_back(vals[r]);
++  return outs;
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_pipeline.cpp b/host/backends/cuda/ptx/ptx_pipeline.cpp
+new file mode 100644
+index 0000000..60e7a9e
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_pipeline.cpp
+@@ -0,0 +1,180 @@
++#include "ptx_emitter.hpp"
++
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++void emit_cp_async_slice(PtxEmitter& e, const gpu::SwizzleLayout& smem, int smem_stage_r,
++                         int gmem_base_rd, const pce::Slice& sl, int batch_r, int row_base_r, int col_base_r,
++                         std::size_t global_rows, std::size_t global_cols, int tid_r, int num_threads);
++
++struct StepContext {
++  int k_coord_r = -1;
++  int read_stage_r = -1;
++  std::vector<int> prefetched_ptrs;
++};
++
++static int resolve_offset_r(PtxEmitter& e, const std::optional<std::size_t>& opt_idx,
++                            const std::vector<int>& grid_coords, int k_coord_r) {
++  if (!opt_idx.has_value()) {
++    int z = e.alloc_r();
++    e.mov_u32(z, 0);
++    return z;
++  }
++  const std::size_t idx = *opt_idx;
++  if (idx < grid_coords.size()) return grid_coords[idx];
++  return k_coord_r;
++}
++
++static std::size_t resolve_dim(const pce::Program& prog, const ProblemShape& shape, const std::string& dim) {
++  if (auto it = prog.full_axes.find(dim); it != prog.full_axes.end()) return it->second;
++  if (dim == "M") return shape.m;
++  if (dim == "N") return shape.n;
++  if (dim == "K") return shape.k;
++  return 1;
++}
++
++// Generic S-stage cp.async ring-buffer pipeline + split-K / dynamic causal bounds (via ReduceLoopSpec).
++void emit_reduce_pipeline(PtxEmitter& e, const gpu::LowerPlan& plan, const pce::Program& prog,
++                          const ProblemShape& shape, const std::vector<int>& base_ptrs,
++                          const std::vector<int>& grid_coords, int batch_r, int tid_r, int smem_base_r,
++                          const std::function<void(const StepContext&)>& emit_step) {
++  const auto& spec = plan.reduce_spec;
++  const int num_threads = plan.num_warps * plan.warp_size;
++  const int stages = plan.stages;
++  const bool use_ring = !plan.prefetch_slices.empty();
++
++  // Compute [k_start_r, k_end_r) from ReduceLoopSpec (supports split_k on ctaid.z and causal upper bound).
++  int k_start_r = e.alloc_r(), k_end_r = e.alloc_r();
++  if (spec.split_k > 1) {
++    const std::size_t k_per_split = gpu::split_k_chunk(spec.k_total, spec.bk, spec.split_k);
++    int split_id = e.mov_sreg("ctaid.z");
++    e.line("mul.lo.u32 " + e.r(k_start_r) + ", " + e.r(split_id) + ", " + std::to_string(k_per_split) + ";");
++    int raw_end = e.alloc_r();
++    e.line("add.u32 " + e.r(raw_end) + ", " + e.r(k_start_r) + ", " + std::to_string(k_per_split) + ";");
++    e.line("min.u32 " + e.r(k_end_r) + ", " + e.r(raw_end) + ", " + std::to_string(spec.k_total) + ";");
++  } else {
++    if (spec.has_lower && spec.lower_coord < grid_coords.size()) {
++      if (spec.lower_offset > 0)
++        e.line("add.u32 " + e.r(k_start_r) + ", " + e.r(grid_coords[spec.lower_coord]) + ", " + std::to_string(spec.lower_offset) + ";");
++      else
++        e.line("mov.u32 " + e.r(k_start_r) + ", " + e.r(grid_coords[spec.lower_coord]) + ";");
++    } else {
++      e.mov_u32(k_start_r, 0);
++    }
++    if (spec.has_upper && spec.upper_coord < grid_coords.size()) {
++      int u_raw = e.alloc_r();
++      e.line("add.u32 " + e.r(u_raw) + ", " + e.r(grid_coords[spec.upper_coord]) + ", " + std::to_string(spec.upper_offset) + ";");
++      e.line("min.u32 " + e.r(k_end_r) + ", " + e.r(u_raw) + ", " + std::to_string(spec.k_total) + ";");
++    } else {
++      e.mov_u32(k_end_r, static_cast<std::uint32_t>(spec.k_total));
++    }
++  }
++
++  auto emit_stage_load = [&](int k_r, int stage_idx_r) {
++    for (const auto& ps : plan.prefetch_slices) {
++      const auto& sl = *ps.slice;
++      const auto& tens = prog.tensors[sl.tensor];
++      const std::size_t gr = resolve_dim(prog, shape, tens.shape[0]);
++      const std::size_t gc = resolve_dim(prog, shape, tens.shape[1]);
++      int row_r = resolve_offset_r(e, sl.offsets[0], grid_coords, k_r);
++      int col_r = resolve_offset_r(e, sl.offsets[1], grid_coords, k_r);
++      int smem_ptr = e.alloc_r();
++      e.line("mad.lo.u32 " + e.r(smem_ptr) + ", " + e.r(stage_idx_r) + ", " +
++             std::to_string(ps.layout.stage_bytes()) + ", " + e.r(smem_base_r) + ";");
++      if (ps.layout.base_offset > 0)
++        e.line("add.u32 " + e.r(smem_ptr) + ", " + e.r(smem_ptr) + ", " + std::to_string(ps.layout.base_offset) + ";");
++      emit_cp_async_slice(e, ps.layout, smem_ptr, base_ptrs[sl.tensor], sl, batch_r, row_r, col_r,
++                          gr, gc, tid_r, num_threads);
++    }
++    e.cp_async_commit();
++  };
++
++  int k_cur = e.alloc_r(), k_fetch = e.alloc_r(), read_st = e.alloc_r(), write_st = e.alloc_r();
++  e.line("mov.u32 " + e.r(k_cur) + ", " + e.r(k_start_r) + ";");
++  e.line("mov.u32 " + e.r(k_fetch) + ", " + e.r(k_start_r) + ";");
++  e.mov_u32(read_st, 0);
++  e.mov_u32(write_st, 0);
++
++  if (use_ring) {
++    const int prefill = std::max(1, stages - 1);
++    for (int s = 0; s < prefill; ++s) {
++      int p_in = e.alloc_p(), lbl_skip = e.alloc_label();
++      e.line("setp.lt.u32 " + e.p(p_in) + ", " + e.r(k_fetch) + ", " + e.r(k_end_r) + ";");
++      e.br_if(p_in, lbl_skip, true);
++      emit_stage_load(k_fetch, write_st);
++      e.line("add.u32 " + e.r(k_fetch) + ", " + e.r(k_fetch) + ", " + std::to_string(spec.bk) + ";");
++      if (stages > 1) {
++        e.line("add.u32 " + e.r(write_st) + ", " + e.r(write_st) + ", 1;");
++        int p_wrap = e.alloc_p();
++        e.line("setp.eq.u32 " + e.p(p_wrap) + ", " + e.r(write_st) + ", " + std::to_string(stages) + ";");
++        e.line("selp.u32 " + e.r(write_st) + ", 0, " + e.r(write_st) + ", " + e.p(p_wrap) + ";");
++      }
++      e.label(lbl_skip);
++    }
++  }
++
++  int lbl_loop = e.alloc_label(), lbl_done = e.alloc_label();
++  e.label(lbl_loop);
++  int p_more = e.alloc_p();
++  e.line("setp.lt.u32 " + e.p(p_more) + ", " + e.r(k_cur) + ", " + e.r(k_end_r) + ";");
++  e.br_if(p_more, lbl_done, true);
++
++  if (use_ring) {
++    const int wait_n = (stages > 1) ? (stages - 2) : 0;
++    e.cp_async_wait(wait_n);
++    e.bar_sync();
++
++    if (stages > 1) {
++      int p_pf = e.alloc_p(), lbl_no_pf = e.alloc_label();
++      e.line("setp.lt.u32 " + e.p(p_pf) + ", " + e.r(k_fetch) + ", " + e.r(k_end_r) + ";");
++      e.br_if(p_pf, lbl_no_pf, true);
++      emit_stage_load(k_fetch, write_st);
++      e.line("add.u32 " + e.r(k_fetch) + ", " + e.r(k_fetch) + ", " + std::to_string(spec.bk) + ";");
++      e.line("add.u32 " + e.r(write_st) + ", " + e.r(write_st) + ", 1;");
++      int p_w = e.alloc_p();
++      e.line("setp.eq.u32 " + e.p(p_w) + ", " + e.r(write_st) + ", " + std::to_string(stages) + ";");
++      e.line("selp.u32 " + e.r(write_st) + ", 0, " + e.r(write_st) + ", " + e.p(p_w) + ";");
++      e.label(lbl_no_pf);
++    }
++  }
++
++  StepContext ctx{k_cur, read_st, {}};
++  ctx.prefetched_ptrs.reserve(plan.prefetch_slices.size());
++  for (const auto& ps : plan.prefetch_slices) {
++    int sp = e.alloc_r();
++    e.line("mad.lo.u32 " + e.r(sp) + ", " + e.r(read_st) + ", " +
++           std::to_string(ps.layout.stage_bytes()) + ", " + e.r(smem_base_r) + ";");
++    if (ps.layout.base_offset > 0)
++      e.line("add.u32 " + e.r(sp) + ", " + e.r(sp) + ", " + std::to_string(ps.layout.base_offset) + ";");
++    ctx.prefetched_ptrs.push_back(sp);
++  }
++  emit_step(ctx);
++
++  if (use_ring && stages == 1) {
++    e.bar_sync();
++    int p_pf = e.alloc_p(), lbl_no_pf = e.alloc_label();
++    e.line("setp.lt.u32 " + e.p(p_pf) + ", " + e.r(k_fetch) + ", " + e.r(k_end_r) + ";");
++    e.br_if(p_pf, lbl_no_pf, true);
++    emit_stage_load(k_fetch, write_st);
++    e.line("add.u32 " + e.r(k_fetch) + ", " + e.r(k_fetch) + ", " + std::to_string(spec.bk) + ";");
++    e.label(lbl_no_pf);
++  } else if (use_ring && stages > 1) {
++    e.line("add.u32 " + e.r(read_st) + ", " + e.r(read_st) + ", 1;");
++    int p_rw = e.alloc_p();
++    e.line("setp.eq.u32 " + e.p(p_rw) + ", " + e.r(read_st) + ", " + std::to_string(stages) + ";");
++    e.line("selp.u32 " + e.r(read_st) + ", 0, " + e.r(read_st) + ", " + e.p(p_rw) + ";");
++  }
++
++  e.line("add.u32 " + e.r(k_cur) + ", " + e.r(k_cur) + ", " + std::to_string(spec.bk) + ";");
++  e.br(lbl_loop);
++  e.label(lbl_done);
++  if (use_ring) {
++    e.cp_async_wait(0);
++    e.bar_sync();
++  }
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/ptx_standalone_shim.hpp b/host/backends/cuda/ptx/ptx_standalone_shim.hpp
+new file mode 100644
+index 0000000..33be2ec
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_standalone_shim.hpp
+@@ -0,0 +1,85 @@
++#pragma once
++
++// Offline standalone shim ONLY for g++ + ptxas verification without C++23 modules.
++// Never included in CMake tilefusion_host builds (which include internal/backend_iface.hpp).
++#include "../../../../common/include/tilefusion/common/hardware_profile.hpp"
++#include "../../../../common/include/tilefusion/common/types.hpp"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <span>
++#include <string>
++#include <variant>
++#include <vector>
++
++namespace tilefusion::pce {
++
++using tilefusion::DType;
++struct AxisMode { std::int64_t size = 1; std::int64_t stride = 0; };
++struct StridedView {
++  static constexpr std::size_t kMaxModes = 8;
++  std::array<AxisMode, kMaxModes> modes{};
++  std::uint8_t n_batch = 0, n_row = 0, n_col = 0;
++  bool coupled_rc = false, contiguous_plane = false, dense_batch = false;
++  std::int64_t source_span = 0;
++  [[nodiscard]] std::span<const AxisMode> batch_modes() const noexcept { return {modes.data(), n_batch}; }
++  [[nodiscard]] std::span<const AxisMode> row_modes() const noexcept { return {modes.data() + n_batch, n_row}; }
++  [[nodiscard]] std::span<const AxisMode> col_modes() const noexcept { return {modes.data() + n_batch + n_row, n_col}; }
++  [[nodiscard]] bool has_batch() const noexcept { return dense_batch || n_batch > 0; }
++};
++struct WindowView {};
++struct Untile2dView {};
++using View = std::variant<std::monostate, StridedView, WindowView, Untile2dView>;
++
++using Shape = std::array<std::size_t, 2>;
++using Offsets = std::array<std::optional<std::size_t>, 2>;
++struct Tile { Shape shape{1, 1}; DType dtype = DType::f32; };
++enum class Op {
++  add, sub, mul, div, row_sum, dot, literal, dim_extent, scalar_param, cast,
++  exp, log, sqrt, rsqrt, silu, row_max, transpose, left_half, right_half, concat, ge, lt, select
++};
++struct Instruction { Op op; std::vector<std::size_t> args; Tile type; float literal = 0; std::string dim; };
++struct Payload {
++  std::string name; std::vector<Tile> params; std::vector<Instruction> ops;
++  std::vector<std::size_t> results; std::vector<Tile> result_types;
++};
++struct Tensor { std::string name; std::array<std::string, 2> shape; DType dtype = DType::f16; };
++struct Slice { std::size_t tensor = 0; Offsets offsets{}; Tile type; float pad = 0; View view{}; bool viewed = false; };
++struct Coord { std::optional<std::size_t> coord; Tile type; };
++struct Call { std::size_t payload = 0; std::vector<std::size_t> args; };
++struct Block { std::vector<std::variant<Slice, Call, Coord>> bindings; std::vector<std::size_t> results; };
++struct Axis { std::string dim; std::size_t step = 1; };
++struct InitTile { Tile tile; float value = 0; };
++struct Bound { std::size_t coord = 0; std::size_t step_offset = 0; };
++struct Reduce {
++  Axis axis; std::vector<InitTile> inits; Block step;
++  bool associative = false, commutative = false;
++  std::optional<std::size_t> combine;
++  std::optional<Bound> lower, upper;
++};
++struct Store { Offsets offsets{}; std::size_t value = 0; bool batched = false; };
++struct Program {
++  std::string name; std::vector<Tensor> tensors; std::vector<Payload> payloads;
++  std::vector<Axis> grid; Block prologue; std::optional<Reduce> reduce;
++  Block body; std::vector<Store> stores; std::map<std::string, std::size_t> full_axes;
++};
++struct Kernel {
++  Program program_;
++  const Program& program() const& { return program_; }
++};
++
++}  // namespace tilefusion::pce
++
++namespace tilefusion {
++
++struct ProblemShape { std::size_t m = 1, n = 1, k = 1, batch = 1, view_inner_align = 0; };
++struct ScheduleConfig {
++  std::size_t bm = 1, bn = 1, bk = 1;
++  std::size_t num_warps = 4, num_stages = 1, split_k = 1, l2_swizzle_group_m = 1;
++};
++struct ScheduledKernel { pce::Kernel kernel; ScheduleConfig schedule; ProblemShape shape; };
++
++}  // namespace tilefusion
+diff --git a/host/backends/cuda/ptx/ptx_view.cpp b/host/backends/cuda/ptx/ptx_view.cpp
+new file mode 100644
+index 0000000..d0bbf61
+--- /dev/null
++++ b/host/backends/cuda/ptx/ptx_view.cpp
+@@ -0,0 +1,105 @@
++#include "ptx_emitter.hpp"
++
++#include <bit>
++#include <string>
++
++namespace tilefusion::host::detail::cuda::ptx {
++
++// Strength-reduced constant unsigned div/rem: uses shr/and for powers of two.
++void emit_div_rem_const(PtxEmitter& e, int val_r, std::size_t c, int& out_q, int& out_r) {
++  out_q = e.alloc_r();
++  out_r = e.alloc_r();
++  if (c <= 1) {
++    e.line("mov.u32 " + e.r(out_q) + ", " + e.r(val_r) + ";");
++    e.mov_u32(out_r, 0);
++    return;
++  }
++  if (std::has_single_bit(c)) {
++    const unsigned sh = static_cast<unsigned>(std::countr_zero(c));
++    e.line("shr.u32 " + e.r(out_q) + ", " + e.r(val_r) + ", " + std::to_string(sh) + ";");
++    e.line("and.b32 " + e.r(out_r) + ", " + e.r(val_r) + ", " + std::to_string(c - 1) + ";");
++  } else {
++    e.line("div.u32 " + e.r(out_q) + ", " + e.r(val_r) + ", " + std::to_string(c) + ";");
++    e.line("rem.u32 " + e.r(out_r) + ", " + e.r(val_r) + ", " + std::to_string(c) + ";");
++  }
++}
++
++static void emit_mode_list(PtxEmitter& e, std::span<const pce::AxisMode> modes,
++                           int coord_r, int off_r) {
++  int rem = coord_r;
++  for (std::size_t k = modes.size(); k-- > 0;) {
++    const auto& m = modes[k];
++    if (m.size <= 1) continue;
++    int dig = -1;
++    if (k == 0) {
++      dig = rem;
++    } else {
++      int next = -1;
++      emit_div_rem_const(e, rem, static_cast<std::size_t>(m.size), next, dig);
++      rem = next;
++    }
++    if (m.stride == 1) {
++      e.line("add.s32 " + e.r(off_r) + ", " + e.r(off_r) + ", " + e.r(dig) + ";");
++    } else if (m.stride != 0) {
++      e.line("mad.lo.s32 " + e.r(off_r) + ", " + e.r(dig) + ", " +
++             std::to_string(m.stride) + ", " + e.r(off_r) + ";");
++    }
++  }
++}
++
++// Compute linear physical element offset for a native pce::StridedView.
++int emit_view_elem_offset(PtxEmitter& e, const pce::StridedView& v,
++                          int batch_r, int row_r, int col_r,
++                          std::size_t virt_rows, std::size_t virt_cols) {
++  int off = e.alloc_r();
++  if (v.contiguous_plane) {
++    e.line("mad.lo.s32 " + e.r(off) + ", " + e.r(row_r) + ", " +
++           std::to_string(virt_cols) + ", " + e.r(col_r) + ";");
++  } else {
++    e.mov_u32(off, 0);
++    if (v.coupled_rc) {
++      int flat = e.alloc_r();
++      e.line("mad.lo.s32 " + e.r(flat) + ", " + e.r(row_r) + ", " +
++             std::to_string(virt_cols) + ", " + e.r(col_r) + ";");
++      emit_mode_list(e, v.row_modes(), flat, off);
++    } else {
++      emit_mode_list(e, v.row_modes(), row_r, off);
++      emit_mode_list(e, v.col_modes(), col_r, off);
++    }
++  }
++  if (batch_r >= 0) {
++    if (v.dense_batch && v.n_batch == 0) {
++      e.line("mad.lo.s32 " + e.r(off) + ", " + e.r(batch_r) + ", " +
++             std::to_string(virt_rows * virt_cols) + ", " + e.r(off) + ";");
++    } else if (v.n_batch > 0) {
++      emit_mode_list(e, v.batch_modes(), batch_r, off);
++    }
++  }
++  return off;
++}
++
++int emit_ptr_add(PtxEmitter& e, int base_rd, int elem_off_r, std::size_t elem_bytes) {
++  int bytes_rd = e.alloc_rd(), dst_rd = e.alloc_rd();
++  e.line("mul.wide.u32 " + e.rd(bytes_rd) + ", " + e.r(elem_off_r) + ", " + std::to_string(elem_bytes) + ";");
++  e.line("add.u64 " + e.rd(dst_rd) + ", " + e.rd(base_rd) + ", " + e.rd(bytes_rd) + ";");
++  return dst_rd;
++}
++
++void emit_l2_cta_swizzle(PtxEmitter& e, int grid_m, int grid_n, int group_m,
++                         int& out_bm, int& out_bn) {
++  int bx = e.mov_sreg("ctaid.x"), by = e.mov_sreg("ctaid.y"), pid = e.alloc_r();
++  e.line("mad.lo.s32 " + e.r(pid) + ", " + e.r(by) + ", " + std::to_string(grid_m) + ", " + e.r(bx) + ";");
++  int grp_id = -1, pid_in_grp = -1;
++  emit_div_rem_const(e, pid, static_cast<std::size_t>(group_m * grid_n), grp_id, pid_in_grp);
++  int first_m = e.alloc_r(), rem_m = e.alloc_r(), grp_sz = e.alloc_r(), bm_off = e.alloc_r();
++  out_bm = e.alloc_r();
++  out_bn = e.alloc_r();
++  e.line("mul.lo.u32 " + e.r(first_m) + ", " + e.r(grp_id) + ", " + std::to_string(group_m) + ";");
++  e.line("sub.s32 " + e.r(rem_m) + ", " + std::to_string(grid_m) + ", " + e.r(first_m) + ";");
++  e.line("min.s32 " + e.r(grp_sz) + ", " + e.r(rem_m) + ", " + std::to_string(group_m) + ";");
++  e.line("rem.u32 " + e.r(bm_off) + ", " + e.r(pid_in_grp) + ", " + e.r(grp_sz) + ";");
++  e.line("add.s32 " + e.r(out_bm) + ", " + e.r(first_m) + ", " + e.r(bm_off) + ";");
++  e.line("div.u32 " + e.r(out_bn) + ", " + e.r(pid_in_grp) + ", " + e.r(grp_sz) + ";");
++}
++
++}  // namespace tilefusion::host::detail::cuda::ptx
+diff --git a/host/backends/cuda/ptx/test_ptx_backend.cpp b/host/backends/cuda/ptx/test_ptx_backend.cpp
+new file mode 100644
+index 0000000..1f09ccc
+--- /dev/null
++++ b/host/backends/cuda/ptx/test_ptx_backend.cpp
+@@ -0,0 +1,258 @@
++#include "ptx_emitter.hpp"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++
++using namespace tilefusion;
++using namespace tilefusion::host::detail;
++
++namespace {
++
++common::HardwareProfile make_profile(int sm, std::uint64_t smem_bytes, std::uint32_t max_stages, bool tf32) {
++  common::HardwareProfile hw{};
++  hw.simd_vl = 32;
++  hw.max_warps_per_block = 32;
++  hw.max_warps_per_unit = (sm == 80) ? 64 : 48;
++  hw.warp_schedulers_per_unit = 4;
++  hw.max_pipeline_stages = max_stages;
++  hw.reg_per_unit_bytes = 262144;
++  hw.reg_per_block_bytes = 262144;
++  hw.reg_per_thread_bytes = 1020;  // 255 * 4B
++  hw.onchip_budget_bytes = smem_bytes;
++  hw.dot_min_m = 16;
++  hw.dot_min_n = 8;
++  hw.dot_min_k = 16;
++  hw.sector_bytes = 32;
++  hw.cuda = common::HardwareProfile::CudaInfo{0, sm, 12090, 84, tf32};
++  return hw;
++}
++
++pce::StridedView make_im2col_view(int H, int W, int C, int R, int S) {
++  pce::StridedView v{};
++  v.n_row = 2; v.n_col = 3;
++  v.modes[0] = {H, W * C}; v.modes[1] = {W, C};
++  v.modes[2] = {R, W * C}; v.modes[3] = {S, C}; v.modes[4] = {C, 1};
++  return v;
++}
++
++ScheduledKernel build_rmsnorm(DType dt) {
++  pce::Program p; p.name = "rmsnorm_f16";
++  p.tensors = {{"x", {"M", "N"}, dt}, {"w", {"1", "N"}, dt}, {"y", {"M", "N"}, dt}};
++  p.grid = {{"M", 1}}; p.full_axes = {{"M", 1024}, {"N", 1024}};
++  pce::Payload pl; pl.params = {{{1, 1024}, dt}, {{1, 1024}, dt}};
++  pl.ops = {
++      {pce::Op::mul, {0, 0}, {{1, 1024}, DType::f32}},
++      {pce::Op::row_sum, {2}, {{1, 1}, DType::f32}},
++      {pce::Op::dim_extent, {}, {{1, 1}, DType::f32}, 0.f, "N"},
++      {pce::Op::div, {3, 4}, {{1, 1}, DType::f32}},
++      {pce::Op::literal, {}, {{1, 1}, DType::f32}, 1e-6f},
++      {pce::Op::add, {5, 6}, {{1, 1}, DType::f32}},
++      {pce::Op::rsqrt, {7}, {{1, 1}, DType::f32}},
++      {pce::Op::mul, {0, 8}, {{1, 1024}, DType::f32}},
++      {pce::Op::mul, {9, 1}, {{1, 1024}, DType::f32}},
++  };
++  pl.results = {10}; p.payloads = {pl};
++  p.body.bindings = {pce::Slice{0, {0, std::nullopt}, {{1, 1024}, dt}},
++                     pce::Slice{1, {std::nullopt, std::nullopt}, {{1, 1024}, dt}},
++                     pce::Call{0, {0, 1}}};
++  p.stores = {{{0, std::nullopt}, 2}};
++  return {{p}, {1, 1024, 1, 4, 1, 1, 1}, {1024, 1024, 1, 1, 0}};
++}
++
++ScheduledKernel build_swiglu(DType dt) {
++  pce::Program p; p.name = "swiglu_f16";
++  p.tensors = {{"g", {"M", "N"}, dt}, {"u", {"M", "N"}, dt}, {"y", {"M", "N"}, dt}};
++  p.grid = {{"M", 1}, {"N", 1024}}; p.full_axes = {{"M", 1024}, {"N", 4096}};
++  pce::Payload pl; pl.params = {{{1, 1024}, dt}, {{1, 1024}, dt}};
++  pl.ops = {{pce::Op::silu, {0}, {{1, 1024}, DType::f32}}, {pce::Op::mul, {2, 1}, {{1, 1024}, DType::f32}}};
++  pl.results = {3}; p.payloads = {pl};
++  p.body.bindings = {pce::Slice{0, {0, 1}, {{1, 1024}, dt}}, pce::Slice{1, {0, 1}, {{1, 1024}, dt}}, pce::Call{0, {0, 1}}};
++  p.stores = {{{0, 1}, 2}};
++  return {{p}, {1, 1024, 1, 4, 1, 1, 1}, {1024, 4096, 1, 1, 0}};
++}
++
++ScheduledKernel build_gemm_bias_silu(DType dt, std::size_t bm, std::size_t bn, std::size_t bk,
++                                     std::size_t stages, std::size_t split_k, const std::string& name) {
++  pce::Program p; p.name = name;
++  p.tensors = {{"a", {"M", "K"}, dt}, {"b", {"K", "N"}, dt}, {"bias", {"1", "N"}, dt}, {"c", {"M", "N"}, dt}};
++  p.grid = {{"M", bm}, {"N", bn}}; p.full_axes = {{"M", 2048}, {"N", 2048}, {"K", 2048}};
++  pce::Payload step_pl; step_pl.params = {{{bm, bn}, DType::f32}, {{bm, bk}, dt}, {{bk, bn}, dt}};
++  step_pl.ops = {{pce::Op::dot, {1, 2}, {{bm, bn}, DType::f32}}, {pce::Op::add, {0, 3}, {{bm, bn}, DType::f32}}};
++  step_pl.results = {4};
++  pce::Payload ep_pl; ep_pl.params = {{{bm, bn}, DType::f32}, {{1, bn}, dt}};
++  ep_pl.ops = {{pce::Op::add, {0, 1}, {{bm, bn}, DType::f32}}, {pce::Op::silu, {2}, {{bm, bn}, DType::f32}}};
++  ep_pl.results = {3};
++  p.payloads = {step_pl, ep_pl};
++
++  pce::Reduce red; red.axis = {"K", bk}; red.inits = {{{{bm, bn}, DType::f32}, 0.f}};
++  red.step.bindings = {pce::Slice{0, {0, 2}, {{bm, bk}, dt}}, pce::Slice{1, {2, 1}, {{bk, bn}, dt}},
++                       pce::Call{0, {0, 1, 2}}};
++  red.step.results = {3}; p.reduce = red;
++  p.body.bindings = {pce::Slice{2, {std::nullopt, 1}, {{1, bn}, dt}}, pce::Call{1, {0, 1}}};
++  p.stores = {{{0, 1}, 2}};
++  return {{p}, {bm, bn, bk, 4, stages, split_k, 8}, {2048, 2048, 2048, 1, 0}};
++}
++
++ScheduledKernel build_flash_attn(DType dt, std::size_t bm, std::size_t bn, std::size_t d, std::size_t stages) {
++  pce::Program p; p.name = "flash_attn_causal_f16";
++  p.tensors = {{"q", {"M", "D"}, dt}, {"k", {"K", "D"}, dt}, {"v", {"K", "D"}, dt}, {"o", {"M", "D"}, dt}};
++  p.grid = {{"M", bm}}; p.full_axes = {{"M", 1024}, {"K", 1024}, {"D", d}};
++  p.prologue.bindings = {pce::Slice{0, {0, std::nullopt}, {{bm, d}, dt}}, pce::Coord{0, {{bm, 1}, DType::f32}}};
++
++  pce::Payload step_pl;
++  step_pl.params = {{{bm, d}, dt}, {{bm, 1}, DType::f32}, {{bm, d}, DType::f32},
++                    {{bm, 1}, DType::f32}, {{bm, 1}, DType::f32},
++                    {{bn, d}, dt}, {{bn, d}, dt}, {{1, bn}, DType::f32}};
++  step_pl.ops = {
++      {pce::Op::transpose, {5}, {{d, bn}, dt}},
++      {pce::Op::dot, {0, 8}, {{bm, bn}, DType::f32}},
++      {pce::Op::literal, {}, {{1, 1}, DType::f32}, 0.125f},
++      {pce::Op::mul, {9, 10}, {{bm, bn}, DType::f32}},
++      {pce::Op::ge, {1, 7}, {{bm, bn}, DType::f32}},
++      {pce::Op::literal, {}, {{1, 1}, DType::f32}, -1e9f},
++      {pce::Op::select, {12, 11, 13}, {{bm, bn}, DType::f32}},
++      {pce::Op::row_max, {14}, {{bm, 1}, DType::f32}},
++      {pce::Op::ge, {15, 3}, {{bm, 1}, DType::f32}},
++      {pce::Op::select, {16, 15, 3}, {{bm, 1}, DType::f32}},  // m_new = 17
++      {pce::Op::sub, {3, 17}, {{bm, 1}, DType::f32}},
++      {pce::Op::exp, {18}, {{bm, 1}, DType::f32}},            // alpha = 19
++      {pce::Op::sub, {14, 17}, {{bm, 1}, DType::f32}},
++      {pce::Op::exp, {20}, {{bm, 1}, DType::f32}},            // p = 21
++      {pce::Op::row_sum, {21}, {{bm, 1}, DType::f32}},
++      {pce::Op::mul, {4, 19}, {{bm, 1}, DType::f32}},
++      {pce::Op::add, {23, 22}, {{bm, 1}, DType::f32}},        // l_new = 24
++      {pce::Op::mul, {2, 19}, {{bm, d}, DType::f32}},         // acc_s = 25
++      {pce::Op::dot, {21, 6}, {{bm, d}, DType::f32}},         // pv = 26
++      {pce::Op::add, {25, 26}, {{bm, d}, DType::f32}},        // acc_new = 27
++  };
++  step_pl.results = {27, 17, 24};
++  pce::Payload ep_pl; ep_pl.params = {{{bm, d}, DType::f32}, {{bm, 1}, DType::f32}};
++  ep_pl.ops = {{pce::Op::div, {0, 1}, {{bm, d}, DType::f32}}}; ep_pl.results = {2};
++  p.payloads = {step_pl, ep_pl};
++
++  pce::Reduce red; red.axis = {"K", bn}; red.upper = pce::Bound{0, bm};
++  red.inits = {{{{bm, d}, DType::f32}, 0.f}, {{{bm, 1}, DType::f32}, -1e9f}, {{{bm, 1}, DType::f32}, 0.f}};
++  red.step.bindings = {pce::Slice{1, {1, std::nullopt}, {{bn, d}, dt}},
++                       pce::Slice{2, {1, std::nullopt}, {{bn, d}, dt}},
++                       pce::Coord{1, {{1, bn}, DType::f32}},
++                       pce::Call{0, {0, 1, 2, 3, 4, 5, 6, 7}}};
++  red.step.results = {8, 9, 10}; p.reduce = red;
++  p.body.bindings = {pce::Call{1, {2, 4}}};
++  p.stores = {{{0, std::nullopt}, 5}};
++  return {{p}, {bm, d, bn, 4, stages, 1, 1}, {1024, d, 1024, 16, 0}};
++}
++
++ScheduledKernel build_conv2d_im2col(DType dt) {
++  pce::Program p; p.name = "conv2d_im2col_bias_relu_f16";
++  p.tensors = {{"x", {"M", "K"}, dt}, {"w", {"K", "N"}, dt}, {"b", {"1", "N"}, dt}, {"y", {"M", "N"}, dt}};
++  p.grid = {{"M", 64}, {"N", 64}}; p.full_axes = {{"M", 3136}, {"N", 64}, {"K", 576}};
++  pce::Payload s_pl; s_pl.params = {{{64, 64}, DType::f32}, {{64, 32}, dt}, {{32, 64}, dt}};
++  s_pl.ops = {{pce::Op::dot, {1, 2}, {{64, 64}, DType::f32}}, {pce::Op::add, {0, 3}, {{64, 64}, DType::f32}}};
++  s_pl.results = {4};
++  pce::Payload e_pl; e_pl.params = {{{64, 64}, DType::f32}, {{1, 64}, dt}};
++  e_pl.ops = {{pce::Op::add, {0, 1}, {{64, 64}, DType::f32}},
++              {pce::Op::literal, {}, {{1, 1}, DType::f32}, 0.f},
++              {pce::Op::ge, {2, 3}, {{64, 64}, DType::f32}},
++              {pce::Op::select, {4, 2, 3}, {{64, 64}, DType::f32}}};
++  e_pl.results = {5}; p.payloads = {s_pl, e_pl};
++
++  pce::Slice x_sl{0, {0, 2}, {{64, 32}, dt}, 0.f, make_im2col_view(56, 56, 64, 3, 3), true};
++  pce::Reduce red; red.axis = {"K", 32}; red.inits = {{{{64, 64}, DType::f32}, 0.f}};
++  red.step.bindings = {x_sl, pce::Slice{1, {2, 1}, {{32, 64}, dt}}, pce::Call{0, {0, 1, 2}}};
++  red.step.results = {3}; p.reduce = red;
++  p.body.bindings = {pce::Slice{2, {std::nullopt, 1}, {{1, 64}, dt}}, pce::Call{1, {0, 1}}};
++  p.stores = {{{0, 1}, 2}};
++  return {{p}, {64, 64, 32, 4, 3, 1, 8}, {3136, 64, 576, 1, 0}};
++}
++
++ScheduledKernel build_adamw(DType dt) {
++  pce::Program p; p.name = "adamw_step_f16";
++  p.tensors = {{"p", {"M", "N"}, dt}, {"g", {"M", "N"}, dt}, {"m", {"M", "N"}, dt}, {"v", {"M", "N"}, dt},
++               {"p_out", {"M", "N"}, dt}, {"m_out", {"M", "N"}, dt}, {"v_out", {"M", "N"}, dt}};
++  p.grid = {{"M", 1}, {"N", 1024}}; p.full_axes = {{"M", 1024}, {"N", 1024}};
++  pce::Payload pl; pl.params = {{{1, 1024}, dt}, {{1, 1024}, dt}, {{1, 1024}, dt}, {{1, 1024}, dt}};
++  pl.ops = {
++      {pce::Op::literal, {}, {{1, 1}, DType::f32}, 0.9f}, {pce::Op::literal, {}, {{1, 1}, DType::f32}, 0.1f},
++      {pce::Op::mul, {2, 4}, {{1, 1024}, DType::f32}}, {pce::Op::mul, {1, 5}, {{1, 1024}, DType::f32}},
++      {pce::Op::add, {6, 7}, {{1, 1024}, DType::f32}},  // m_new = 8
++      {pce::Op::literal, {}, {{1, 1}, DType::f32}, 0.999f}, {pce::Op::literal, {}, {{1, 1}, DType::f32}, 0.001f},
++      {pce::Op::mul, {1, 1}, {{1, 1024}, DType::f32}}, {pce::Op::mul, {3, 9}, {{1, 1024}, DType::f32}},
++      {pce::Op::mul, {11, 10}, {{1, 1024}, DType::f32}}, {pce::Op::add, {12, 13}, {{1, 1024}, DType::f32}},  // v_new = 14
++      {pce::Op::sqrt, {14}, {{1, 1024}, DType::f32}}, {pce::Op::literal, {}, {{1, 1}, DType::f32}, 1e-8f},
++      {pce::Op::add, {15, 16}, {{1, 1024}, DType::f32}}, {pce::Op::div, {8, 17}, {{1, 1024}, DType::f32}},
++      {pce::Op::literal, {}, {{1, 1}, DType::f32}, 1e-3f}, {pce::Op::mul, {18, 19}, {{1, 1024}, DType::f32}},
++      {pce::Op::sub, {0, 20}, {{1, 1024}, DType::f32}},  // p_new = 21
++  };
++  pl.results = {21, 8, 14}; p.payloads = {pl};
++  p.body.bindings = {pce::Slice{0, {0, 1}, {{1, 1024}, dt}}, pce::Slice{1, {0, 1}, {{1, 1024}, dt}},
++                     pce::Slice{2, {0, 1}, {{1, 1024}, dt}}, pce::Slice{3, {0, 1}, {{1, 1024}, dt}},
++                     pce::Call{0, {0, 1, 2, 3}}};
++  p.stores = {{{0, 1}, 4}, {{0, 1}, 5}, {{0, 1}, 6}};
++  return {{p}, {1, 1024, 1, 4, 1, 1, 1}, {1024, 1024, 1, 1, 0}};
++}
++
++int run_ptxas(const std::string& ptxas_bin, const std::string& name, const cuda::ptx::PtxKernel& k, int sm) {
++  const std::string ptx_path = "/tmp/tf_v2_" + name + ".ptx";
++  const std::string cubin_path = "/tmp/tf_v2_" + name + ".cubin";
++  { std::ofstream f(ptx_path); f << k.ptx; }
++  const std::string cmd = ptxas_bin + " -O3 --verbose -arch=sm_" + std::to_string(sm) +
++                          " " + ptx_path + " -o " + cubin_path + " 2>&1";
++  auto t0 = std::chrono::steady_clock::now();
++  FILE* pipe = popen(cmd.c_str(), "r");
++  std::string out; char buf[256];
++  while (pipe && std::fgets(buf, sizeof(buf), pipe)) out += buf;
++  int rc = pipe ? pclose(pipe) : -1;
++  double ptxas_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++  std::cout << "[" << name << " sm_" << sm << "] warps=" << k.warps << " smem=" << k.shared
++            << "B ptx=" << k.ptx.size() << "B ptxas=" << ptxas_ms << "ms rc=" << rc << "\n";
++  for (std::size_t pos = 0; pos < out.size();) {
++    std::size_t nl = out.find('\n', pos);
++    std::string ln = out.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
++    if (ln.find("registers") != std::string::npos || ln.find("spill") != std::string::npos || rc != 0)
++      std::cout << "  " << ln << "\n";
++    if (nl == std::string::npos) break;
++    pos = nl + 1;
++  }
++  return rc;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  const std::string ptxas_bin = (argc > 1) ? argv[1] : "ptxas";
++  const auto hw89 = make_profile(89, 101376, 4, true);
++  const auto hw80 = make_profile(80, 163840, 5, true);
++
++  struct Case { std::string tag; ScheduledKernel sk; common::HardwareProfile hw; DType dt; };
++  std::vector<Case> cases = {
++      {"rmsnorm_f16", build_rmsnorm(DType::f16), hw89, DType::f16},
++      {"swiglu_f16", build_swiglu(DType::f16), hw89, DType::f16},
++      {"gemm_bias_silu_f16", build_gemm_bias_silu(DType::f16, 128, 128, 32, 3, 1, "gemm_bias_silu_f16"), hw89, DType::f16},
++      {"gemm_tf32_f32", build_gemm_bias_silu(DType::f32, 64, 64, 16, 3, 1, "gemm_tf32_f32"), hw89, DType::f32},
++      {"gemm_splitk4_f16", build_gemm_bias_silu(DType::f16, 128, 128, 32, 3, 4, "gemm_splitk4_f16"), hw89, DType::f16},
++      {"flash_attn_causal_f16", build_flash_attn(DType::f16, 64, 64, 64, 2), hw89, DType::f16},
++      {"conv2d_im2col_bias_relu_f16", build_conv2d_im2col(DType::f16), hw89, DType::f16},
++      {"adamw_step_f16", build_adamw(DType::f16), hw89, DType::f16},
++      {"gemm_bias_silu_f16_a100", build_gemm_bias_silu(DType::f16, 128, 128, 32, 4, 1, "gemm_bias_silu_f16"), hw80, DType::f16},
++      {"flash_attn_causal_f16_a100", build_flash_attn(DType::f16, 64, 64, 64, 3), hw80, DType::f16},
++  };
++
++  int fails = 0;
++  for (const auto& c : cases) {
++    auto t0 = std::chrono::steady_clock::now();
++    auto k = cuda::ptx::lower_ptx(c.sk, c.hw, c.dt);
++    double emit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    std::cout << "emit=" << emit_ms << "ms ";
++    fails += (run_ptxas(ptxas_bin, c.tag, k, c.hw.cuda->compute_capability) != 0);
++  }
++  auto sk2 = cuda::ptx::lower_split_k_reduce_ptx(4, 2048 * 2048, hw89, DType::f16);
++  fails += (run_ptxas(ptxas_bin, "split_k_reduce_f16", sk2, 89) != 0);
++
++  std::cout << "\nTOTAL: " << (cases.size() + 1 - fails) << "/" << (cases.size() + 1) << " passed\n";
++  return fails;
++}
+diff --git a/host/backends/gpu/loop_bounds.hpp b/host/backends/gpu/loop_bounds.hpp
+new file mode 100644
+index 0000000..1b8b0ca
+--- /dev/null
++++ b/host/backends/gpu/loop_bounds.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include <cstddef>
++#include <optional>
++
++namespace tilefusion::host::detail::gpu {
++
++// Describes target-independent reduction loop bounds:
++// - Optional split_k partitioning across CTA z-blocks.
++// - Optional interior/diagonal split when a causal upper bound is present:
++//   [k_start, k_diag) has all causal predicates unconditionally true (skip mask ops!),
++//   [k_diag, k_end) executes the masked diagonal/boundary iterations.
++struct ReduceLoopSpec {
++  std::size_t k_total = 0;
++  std::size_t bk = 1;
++  std::size_t split_k = 1;
++  bool has_lower = false;
++  std::size_t lower_coord = 0;
++  std::size_t lower_offset = 0;
++  bool has_upper = false;
++  std::size_t upper_coord = 0;
++  std::size_t upper_offset = 0;
++  bool can_split_interior = false;  // True when upper bound is triangular (e.g. causal attention).
++};
++
++// Pure arithmetic helper: compute per-split_k K-slice count (in units of bk).
++[[nodiscard]] constexpr std::size_t split_k_chunk(std::size_t k_total, std::size_t bk,
++                                                  std::size_t split_k) noexcept {
++  if (split_k <= 1 || bk == 0) return k_total;
++  const std::size_t k_tiles = (k_total + bk - 1) / bk;
++  const std::size_t tiles_per_split = (k_tiles + split_k - 1) / split_k;
++  return tiles_per_split * bk;
++}
++
++}  // namespace tilefusion::host::detail::gpu
+diff --git a/host/backends/gpu/swizzle.hpp b/host/backends/gpu/swizzle.hpp
+new file mode 100644
+index 0000000..4ee4b7e
+--- /dev/null
++++ b/host/backends/gpu/swizzle.hpp
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace tilefusion::host::detail::gpu {
++
++// Target-independent XOR-swizzled on-chip memory (NVIDIA SMEM / AMD LDS) tile geometry.
++// Parameterized by vector chunk width (bytes) rather than hardcoded ISA constants.
++struct SwizzleLayout {
++  std::size_t rows = 0;
++  std::size_t cols = 0;
++  std::size_t elem_bytes = 2;
++  std::size_t vec_bytes = 16;
++  int stages = 1;
++  std::size_t base_offset = 0;
++
++  [[nodiscard]] constexpr std::size_t row_bytes() const noexcept { return cols * elem_bytes; }
++  [[nodiscard]] constexpr std::size_t stage_bytes() const noexcept { return rows * row_bytes(); }
++  [[nodiscard]] constexpr std::size_t total_bytes() const noexcept {
++    return stage_bytes() * static_cast<std::size_t>(stages);
++  }
++  [[nodiscard]] constexpr std::size_t chunks_per_row() const noexcept {
++    return vec_bytes ? (row_bytes() / vec_bytes) : 0;
++  }
++
++  // Bank-conflict-free XOR mask over vector chunks per row (power-of-two mask in [0..7]).
++  [[nodiscard]] constexpr std::size_t swizzle_mask() const noexcept {
++    const std::size_t chunks = chunks_per_row();
++    if (chunks >= 8) return 7;
++    if (chunks >= 4) return 3;
++    if (chunks >= 2) return 1;
++    return 0;
++  }
++};
++
++}  // namespace tilefusion::host::detail::gpu
+diff --git a/host/backends/gpu/tile_plan.cpp b/host/backends/gpu/tile_plan.cpp
+new file mode 100644
+index 0000000..236a0e8
+--- /dev/null
++++ b/host/backends/gpu/tile_plan.cpp
+@@ -0,0 +1,249 @@
++#include "tile_plan.hpp"
++
++#include <algorithm>
++#include <bit>
++#include <stdexcept>
++
++namespace tilefusion::host::detail::gpu {
++
++namespace {
++
++bool payload_has_op(const pce::Payload& pl, pce::Op target) {
++  for (const auto& inst : pl.ops)
++    if (inst.op == target) return true;
++  return false;
++}
++
++std::vector<bool> find_dot_inputs(const pce::Payload& pl) {
++  std::vector<bool> mask(pl.params.size(), false);
++  for (const auto& inst : pl.ops) {
++    if (inst.op != pce::Op::dot) continue;
++    for (std::size_t k = 0; k < 2 && k < inst.args.size(); ++k) {
++      std::size_t src = inst.args[k];
++      if (src < pl.params.size()) {
++        mask[src] = true;
++      } else {
++        const auto& prev = pl.ops[src - pl.params.size()];
++        if ((prev.op == pce::Op::transpose || prev.op == pce::Op::cast) &&
++            !prev.args.empty() && prev.args[0] < pl.params.size()) {
++          mask[prev.args[0]] = true;
++        }
++      }
++    }
++  }
++  return mask;
++}
++
++std::size_t dim_extent(const ProblemShape& s, const pce::Program& prog, const std::string& dim) {
++  if (dim == "B") return s.batch;
++  if (dim == "M") return s.m;
++  if (dim == "N") return s.n;
++  if (dim == "K") return s.k;
++  if (auto it = prog.full_axes.find(dim); it != prog.full_axes.end()) return it->second;
++  return 1;
++}
++
++std::size_t dtype_bytes_u(DType dt) noexcept {
++  return std::max<std::size_t>(1, dtype_bit_width(dt) / 8);
++}
++
++int choose_num_warps(const ScheduledKernel& sk, const common::HardwareProfile& hw,
++                     std::size_t bm, std::size_t bn, bool has_dot, bool has_heavy_epilogue) {
++  const int max_warps = static_cast<int>(
++      hw.max_warps_per_block > 0 ? hw.max_warps_per_block : hw.max_warps_per_unit);
++  const int warp_sz = static_cast<int>(std::max<std::uint32_t>(1, hw.simd_vl));
++  int w = static_cast<int>(std::max<std::size_t>(1, sk.schedule.num_warps));
++  w = static_cast<int>(std::bit_floor(static_cast<unsigned>(std::clamp(w, 1, std::max(1, max_warps)))));
++
++  if (!has_dot) return w;
++
++  // Query live hardware register ceilings: never hardcode 4 or 8 warps!
++  const std::size_t max_r_thread = hw.reg_per_thread_bytes > 0 ? (hw.reg_per_thread_bytes / 4) : 255;
++  const std::size_t max_r_block = hw.reg_per_block_bytes > 0 ? (hw.reg_per_block_bytes / 4)
++                                                             : (max_r_thread * static_cast<std::size_t>(max_warps * warp_sz));
++  const std::size_t overhead_regs = has_heavy_epilogue ? 96 : 64;
++  while (w * 2 <= max_warps) {
++    const std::size_t acc_regs = (bm * bn) / static_cast<std::size_t>(w * warp_sz);
++    const std::size_t est_regs = acc_regs + overhead_regs;
++    const bool fits_next_block = (est_regs / 2 + overhead_regs) * static_cast<std::size_t>(w * 2 * warp_sz) <= max_r_block;
++    if (est_regs > (max_r_thread * 3) / 4 && fits_next_block) {
++      w *= 2;
++    } else {
++      break;
++    }
++  }
++  return w;
++}
++
++WarpTiling compute_warp_tiling(std::size_t bm, std::size_t bn, int warp_size, int num_warps,
++                               std::size_t mma_m, std::size_t mma_n, bool split_m) {
++  WarpTiling wt;
++  wt.warp_size = warp_size;
++  wt.num_warps = num_warps;
++  const int max_wm = std::max<int>(1, static_cast<int>(bm / std::max<std::size_t>(1, mma_m)));
++  const int max_wn = std::max<int>(1, static_cast<int>(bn / std::max<std::size_t>(1, mma_n)));
++
++  if (split_m) {
++    wt.warps_m = std::min(num_warps, max_wm);
++    wt.warps_n = std::max(1, num_warps / wt.warps_m);
++  } else {
++    // Factor num_warps into balanced 2D (warps_m, warps_n) fitting (bm/mma_m, bn/mma_n).
++    int best_m = 1;
++    for (int wm = 1; wm <= num_warps; wm *= 2) {
++      int wn = num_warps / wm;
++      if (wm <= max_wm && wn <= max_wn && (bm / wm) >= mma_m && (bn / wn) >= mma_n) {
++        if (wm * 2 <= num_warps && (bm / wm) >= (bn / wn)) best_m = wm;
++        else if (best_m == 1) best_m = wm;
++      }
++    }
++    wt.warps_m = best_m;
++    wt.warps_n = std::max(1, num_warps / wt.warps_m);
++  }
++  wt.warp_m = std::max<int>(static_cast<int>(mma_m), static_cast<int>(bm) / wt.warps_m);
++  wt.warp_n = std::max<int>(static_cast<int>(mma_n), static_cast<int>(bn) / wt.warps_n);
++  wt.wm_tiles = std::max<int>(1, wt.warp_m / static_cast<int>(mma_m));
++  wt.wn_tiles = std::max<int>(1, wt.warp_n / static_cast<int>(mma_n));
++  return wt;
++}
++
++}  // namespace
++
++LowerPlan build_plan(const ScheduledKernel& scheduled,
++                     const common::HardwareProfile& hw,
++                     DType storage) {
++  const auto& prog = scheduled.kernel.program();
++  const auto& shape = scheduled.shape;
++  LowerPlan plan;
++
++  plan.warp_size = static_cast<int>(std::max<std::uint32_t>(1, hw.simd_vl));
++  plan.vec_bytes = (hw.sector_bytes >= 32) ? 16 : std::max<std::size_t>(4, hw.sector_bytes);
++  plan.mma_m = std::max<std::size_t>(1, hw.dot_min_m);
++  plan.mma_n = std::max<std::size_t>(1, hw.dot_min_n >= 16 ? hw.dot_min_n / 2 : hw.dot_min_n);
++  plan.mma_k = (storage == DType::f32) ? std::max<std::size_t>(8, hw.dot_min_k / 2)
++                                       : std::max<std::size_t>(1, hw.dot_min_k);
++  plan.l2_group_m = static_cast<int>(std::max<std::size_t>(1, scheduled.schedule.l2_swizzle_group_m));
++
++  bool has_row_reduce = false;
++  bool has_heavy_epilogue = false;
++  for (const auto& pl : prog.payloads) {
++    if (payload_has_op(pl, pce::Op::dot)) plan.has_dot = true;
++    if (payload_has_op(pl, pce::Op::row_max) || payload_has_op(pl, pce::Op::row_sum)) has_row_reduce = true;
++    if (payload_has_op(pl, pce::Op::silu) || payload_has_op(pl, pce::Op::exp)) has_heavy_epilogue = true;
++  }
++  plan.use_split_m = plan.has_dot && has_row_reduce;
++
++  if (prog.grid.size() >= 2 && prog.grid[0].dim != "B") {
++    plan.bm = prog.grid[0].step;
++    plan.bn = prog.grid[1].step;
++    plan.use_cta_swizzle = plan.has_dot && plan.l2_group_m > 1;
++  } else if (!prog.grid.empty()) {
++    plan.bm = prog.grid.back().step;
++    plan.bn = shape.n;
++  }
++  if (prog.reduce.has_value()) {
++    const auto& red = *prog.reduce;
++    plan.bk = red.axis.step;
++    plan.reduce_spec.k_total = dim_extent(shape, prog, red.axis.dim);
++    plan.reduce_spec.bk = red.axis.step;
++    plan.reduce_spec.split_k = std::max<std::size_t>(1, scheduled.schedule.split_k);
++    if (red.lower) {
++      plan.reduce_spec.has_lower = true;
++      plan.reduce_spec.lower_coord = red.lower->coord;
++      plan.reduce_spec.lower_offset = red.lower->step_offset;
++    }
++    if (red.upper) {
++      plan.reduce_spec.has_upper = true;
++      plan.reduce_spec.upper_coord = red.upper->coord;
++      plan.reduce_spec.upper_offset = red.upper->step_offset;
++      plan.reduce_spec.can_split_interior = !red.lower.has_value() && plan.reduce_spec.split_k == 1;
++    }
++  }
++
++  plan.num_warps = choose_num_warps(scheduled, hw, plan.bm, plan.bn, plan.has_dot, has_heavy_epilogue);
++  if (plan.has_dot) {
++    plan.wt = compute_warp_tiling(plan.bm, plan.bn, plan.warp_size, plan.num_warps,
++                                  plan.mma_m, plan.mma_n, plan.use_split_m);
++  }
++
++  // Mark prologue & reduce->step slices feeding Op::dot.
++  const std::size_t n_pro = prog.prologue.bindings.size();
++  const std::size_t n_inits = prog.reduce ? prog.reduce->inits.size() : 0;
++  std::vector<bool> pro_dot(n_pro, false);
++  std::vector<bool> step_dot(prog.reduce ? prog.reduce->step.bindings.size() : 0, false);
++
++  auto scan = [&](const pce::Block& blk, bool is_step) {
++    for (const auto& b : blk.bindings) {
++      const auto* call = std::get_if<pce::Call>(&b);
++      if (!call) continue;
++      auto mask = find_dot_inputs(prog.payloads[call->payload]);
++      for (std::size_t i = 0; i < call->args.size() && i < mask.size(); ++i) {
++        if (!mask[i]) continue;
++        const std::size_t slot = call->args[i];
++        if (slot < n_pro) pro_dot[slot] = true;
++        else if (is_step && slot >= n_pro + n_inits && slot - n_pro - n_inits < step_dot.size())
++          step_dot[slot - n_pro - n_inits] = true;
++      }
++    }
++  };
++  scan(prog.prologue, false);
++  if (prog.reduce) scan(prog.reduce->step, true);
++
++  const std::size_t eb = dtype_bytes_u(storage);
++  const std::size_t max_smem = static_cast<std::size_t>(hw.onchip_budget_bytes);
++  std::size_t smem_off = 0;
++
++  for (std::size_t i = 0; i < n_pro; ++i) {
++    if (!pro_dot[i]) continue;
++    const auto* sl = std::get_if<pce::Slice>(&prog.prologue.bindings[i]);
++    if (!sl) continue;
++    SwizzleLayout lay{sl->type.shape[0], sl->type.shape[1], eb, plan.vec_bytes, 1, smem_off};
++    smem_off += (lay.total_bytes() + 127) & ~std::size_t(127);
++    const std::size_t regs_per_warp_a = (static_cast<std::size_t>(plan.wt.wm_tiles) * (sl->type.shape[1] / plan.mma_k)) * 4;
++    plan.prologue_smem.push_back({i, sl, lay, true, regs_per_warp_a <= 16});
++  }
++  plan.persistent_smem_bytes = smem_off;
++
++  std::size_t single_stage_bytes = 0;
++  if (prog.reduce) {
++    for (std::size_t i = 0; i < prog.reduce->step.bindings.size(); ++i) {
++      if (!step_dot[i]) continue;
++      const auto* sl = std::get_if<pce::Slice>(&prog.reduce->step.bindings[i]);
++      if (!sl) continue;
++      SwizzleLayout lay{sl->type.shape[0], sl->type.shape[1], eb, plan.vec_bytes, 1, 0};
++      single_stage_bytes += (lay.stage_bytes() + 127) & ~std::size_t(127);
++      plan.prefetch_slices.push_back({i, sl, lay, false, false});
++    }
++  }
++
++  const int hw_max_stages = static_cast<int>(std::max<std::uint32_t>(1, hw.max_pipeline_stages));
++  int desired = plan.prefetch_slices.empty()
++                    ? 1
++                    : std::clamp(static_cast<int>(scheduled.schedule.num_stages), 1, hw_max_stages);
++  while (desired > 1 &&
++         plan.persistent_smem_bytes + single_stage_bytes * static_cast<std::size_t>(desired) > max_smem) {
++    --desired;
++  }
++  plan.stages = desired;
++
++  for (auto& ps : plan.prefetch_slices) {
++    ps.layout.stages = plan.stages;
++    ps.layout.base_offset = smem_off;
++    smem_off += (ps.layout.total_bytes() + 127) & ~std::size_t(127);
++  }
++  plan.ring_smem_bytes = smem_off - plan.persistent_smem_bytes;
++
++  // Row-chunked epilogue buffer (mma_m rows * bn * eb) overlaps the released ring-buffer!
++  plan.scratch_smem_offset = plan.persistent_smem_bytes;
++  plan.epilogue_chunk_rows = plan.mma_m;
++  const std::size_t cross_warp_bytes = static_cast<std::size_t>(plan.num_warps) * 16;
++  const std::size_t ep_chunk_bytes = plan.has_dot ? (plan.epilogue_chunk_rows * plan.bn * eb) : 0;
++  std::size_t scratch_need = std::max(cross_warp_bytes, ep_chunk_bytes);
++  plan.use_chunked_epilogue = plan.has_dot && (plan.persistent_smem_bytes + ep_chunk_bytes <= max_smem);
++  if (!plan.use_chunked_epilogue) scratch_need = cross_warp_bytes;
++  plan.total_smem_bytes = std::max(smem_off, plan.persistent_smem_bytes + scratch_need);
++  if (plan.total_smem_bytes > max_smem)
++    throw std::runtime_error("TileFusion GPU planner: required on-chip memory exceeds HardwareProfile budget");
++  return plan;
++}
++
++}  // namespace tilefusion::host::detail::gpu
+diff --git a/host/backends/gpu/tile_plan.hpp b/host/backends/gpu/tile_plan.hpp
+new file mode 100644
+index 0000000..1cde6b4
+--- /dev/null
++++ b/host/backends/gpu/tile_plan.hpp
+@@ -0,0 +1,93 @@
++#pragma once
++
++#include "loop_bounds.hpp"
++#include "swizzle.hpp"
++
++#ifdef TILEFUSION_PTX_STANDALONE
++#include "../cuda/ptx/ptx_standalone_shim.hpp"
++#else
++#include "internal/backend_iface.hpp"
++#endif
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace tilefusion::host::detail::gpu {
++
++// Four orthogonal physical register/memory layouts covering any valid TileFusion Program:
++// 1. scalar:        [1, 1] broadcast register
++// 2. linear_vec:    coalesced vector-width ownership per thread
++// 3. swizzled_smem: 2D XOR-swizzled on-chip tile (persistent or S-stage ring)
++// 4. mma_accum:     MMA accumulator ownership (+ companion mma_row_vec / mma_col_vec / mma_packed_a)
++enum class RegLayoutKind : std::uint8_t {
++  scalar,
++  linear_vec,
++  swizzled_smem,
++  mma_accum,
++  mma_row_vec,
++  mma_col_vec,
++  mma_packed_a,
++};
++
++struct TileReg {
++  RegLayoutKind layout = RegLayoutKind::linear_vec;
++  pce::Tile type{};
++  std::vector<int> regs;  // %f for f32, %r for packed f16x2/bf16x2/b32
++  int wm_tiles = 1;
++  int wn_tiles = 1;
++  SwizzleLayout smem{};
++  int smem_ptr_r = -1;
++  bool transposed = false;
++};
++
++struct WarpTiling {
++  int warp_size = 32;
++  int num_warps = 4;
++  int warps_m = 2;
++  int warps_n = 2;
++  int warp_m = 64;
++  int warp_n = 64;
++  int wm_tiles = 4;
++  int wn_tiles = 8;
++};
++
++struct SmemSlicePlan {
++  std::size_t binding_idx = 0;
++  const pce::Slice* slice = nullptr;
++  SwizzleLayout layout{};
++  bool in_prologue = false;
++  bool keep_in_regs = false;  // True when small prologue tile (e.g. Q[D=64]) fits in registers.
++};
++
++// Output of deterministic O(N) planner: zero hardcoded hardware limits, driven by HardwareProfile.
++struct LowerPlan {
++  bool has_dot = false;
++  bool use_split_m = false;
++  bool use_cta_swizzle = false;
++  bool use_chunked_epilogue = false;
++  int warp_size = 32;
++  int num_warps = 1;
++  int stages = 1;
++  int l2_group_m = 1;
++  std::size_t vec_bytes = 16;
++  std::size_t mma_m = 16;
++  std::size_t mma_n = 8;
++  std::size_t mma_k = 16;
++  std::size_t bm = 1, bn = 1, bk = 1;
++  std::size_t epilogue_chunk_rows = 16;
++  WarpTiling wt{};
++  ReduceLoopSpec reduce_spec{};
++  std::vector<SmemSlicePlan> prologue_smem;
++  std::vector<SmemSlicePlan> prefetch_slices;
++  std::size_t persistent_smem_bytes = 0;
++  std::size_t ring_smem_bytes = 0;
++  std::size_t scratch_smem_offset = 0;
++  std::size_t total_smem_bytes = 0;
++};
++
++LowerPlan build_plan(const ScheduledKernel& scheduled,
++                     const common::HardwareProfile& hw,
++                     DType storage);
++
++}  // namespace tilefusion::host::detail::gpu

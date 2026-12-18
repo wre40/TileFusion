@@ -1,0 +1,110 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "xclang-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "toolchainFile": "${sourceDir}/.pixi/envs/default/opt/xclang/lib/cmake/xclang/toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "windows-xclang-base",
+      "hidden": true,
+      "inherits": "xclang-base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "XCLANG_TARGET": "x86_64-pc-windows-msvc"
+      }
+    },
+    {
+      "name": "windows-xclang",
+      "displayName": "Windows xclang (MSVC, Release)",
+      "inherits": "windows-xclang-base",
+      "binaryDir": "${sourceDir}/build/windows-xclang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "windows-xclang-debug",
+      "displayName": "Windows xclang (MSVC, Debug)",
+      "inherits": "windows-xclang-base",
+      "binaryDir": "${sourceDir}/build/windows-xclang-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "windows-xclang-python",
+      "displayName": "Windows xclang (MSVC, Release + Python)",
+      "inherits": "windows-xclang",
+      "binaryDir": "${sourceDir}/build/windows-xclang-python",
+      "cacheVariables": {
+        "TILEFUSION_BUILD_PYTHON": "ON",
+        "TILEFUSION_COPY_PYTHON_INPLACE": "OFF",
+        "Python_EXECUTABLE": "${sourceDir}/.venv/Scripts/python.exe"
+      }
+    },
+    {
+      "name": "linux-xclang",
+      "displayName": "Linux xclang (Release)",
+      "inherits": "xclang-base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "binaryDir": "${sourceDir}/build/linux-xclang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-xclang",
+      "configurePreset": "windows-xclang"
+    },
+    {
+      "name": "windows-xclang-debug",
+      "configurePreset": "windows-xclang-debug"
+    },
+    {
+      "name": "windows-xclang-python",
+      "configurePreset": "windows-xclang-python"
+    },
+    {
+      "name": "linux-xclang",
+      "configurePreset": "linux-xclang"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-xclang",
+      "configurePreset": "windows-xclang",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-xclang-debug",
+      "configurePreset": "windows-xclang-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-xclang-python",
+      "configurePreset": "windows-xclang-python",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-xclang",
+      "configurePreset": "linux-xclang",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

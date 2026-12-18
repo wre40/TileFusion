@@ -1,0 +1,16 @@
+@tile_payload
+def apply_ln_affine(x: Tile[BM, BN, f32], w: Tile[1, BN, f32], b: Tile[1, BN, f32],
+                    mean: Tile[BM, 1, f32], inv: Tile[BM, 1, f32]) -> Tile[BM, BN, f32]:
+    return (x - mean) * inv * w + b
+
+@tile_kernel
+def layernorm_affine_apply(X: Tensor[M, N, f32], W: Tensor[1, N, f32], B: Tensor[1, N, f32],
+                           Mean: Tensor[M, 1, f32], InvStd: Tensor[M, 1, f32],
+                           Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        Y.store((m, n), apply_ln_affine(X.slice((m, n), (BM, BN)),
+                                        W.slice((0, n), (1, BN)),
+                                        B.slice((0, n), (1, BN)),
+                                        Mean.slice((m, 0), (BM, 1)),
+                                        InvStd.slice((m, 0), (BM, 1))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

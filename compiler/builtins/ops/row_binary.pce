@@ -1,0 +1,11 @@
+@tile_payload
+def combine(x: Tile[BM, BN, f32], row: Tile[1, BN, f32]) -> Tile[BM, BN, f32]:
+    return $op
+
+@tile_kernel
+def row_binary(X: Tensor[M, N, f32], Row: Tensor[1, N, f32], Y: Tensor[M, N, f32],
+               BM: constexpr, BN: constexpr):
+    def block(m: Coord, n: Coord):
+        x = X.slice((m, n), (BM, BN))
+        Y.store((m, n), combine(x, Row.slice((0, n), (1, BN))))
+    tile_map(grid_shape=(M, N), tile_shape=(BM, BN), fn=block)

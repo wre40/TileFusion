@@ -1,0 +1,14 @@
+@tile_payload
+def mean(old: Tile[BM, BN, f32], g: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    return BETA1 * old + ONE_MINUS_BETA1 * g
+
+@tile_payload
+def moment(old: Tile[BM, BN, f32], g: Tile[BM, BN, f32]) -> Tile[BM, BN, f32]:
+    return BETA2 * old + ONE_MINUS_BETA2 * g * g
+
+# c1 and c2 are 1 - beta**step, supplied either as literals or singleton slices.
+@tile_payload
+def update(p: Tile[BM, BN, f32], a: Tile[BM, BN, f32], b: Tile[BM, BN, f32],
+           lr: Tile[1, 1, f32], c1: Tile[1, 1, f32], c2: Tile[1, 1, f32]) -> Tile[BM, BN, f32]:
+    step = (a / c1) / (sqrt(b / c2) + EPS)
+    return p - lr * (step + WEIGHT_DECAY * p)

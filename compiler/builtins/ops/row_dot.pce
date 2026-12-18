@@ -1,0 +1,14 @@
+@tile_payload
+def dot_step(s: Tile[BM, 1, f32], a: Tile[BM, BK, f32], b: Tile[BM, BK, f32]) -> Tile[BM, 1, f32]:
+    return s + tile_row_sum(a * b)
+
+@tile_kernel
+def row_dot(A: Tensor[M, K, f32], B: Tensor[M, K, f32], Y: Tensor[M, 1, f32],
+            BM: constexpr, BK: constexpr):
+    def block(m: Coord):
+        s = tile_reduce(reduce_dim=K, step=BK, init_val=tile_zeros((BM, 1), f32),
+                        step_fn=lambda cur, k: dot_step(cur, A.slice((m, k), (BM, BK)),
+                                                        B.slice((m, k), (BM, BK))),
+                        associative=True, commutative=True)
+        Y.store((m, 0), s)
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

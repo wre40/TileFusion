@@ -1,0 +1,38 @@
+@tile_payload
+def welford_step(cnt: Tile[BM, 1, f32], mean: Tile[BM, 1, f32], m2: Tile[BM, 1, f32],
+                 x: Tile[BM, BK, f32], j: Tile[1, BK, f32]
+                 ) -> (Tile[BM, 1, f32], Tile[BM, 1, f32], Tile[BM, 1, f32]):
+    valid = select(lt(j, dim_scalar(K)), 1.0, 0.0)
+    cnt_b = tile_row_sum(valid)
+    safe_b = select(ge(cnt_b, 1.0), cnt_b, 1.0)
+    # Shift by running mean before summing so large constant offsets do not cancel in f32.
+    shifted = select(lt(j, dim_scalar(K)), x - mean, 0.0)
+    delta = tile_row_sum(shifted) / safe_b
+    dx_b = select(lt(j, dim_scalar(K)), shifted - delta, 0.0)
+    m2_b = tile_row_sum(dx_b * dx_b)
+    cnt_new = cnt + cnt_b
+    safe_new = select(ge(cnt_new, 1.0), cnt_new, 1.0)
+    mean_new = mean + delta * (cnt_b / safe_new)
+    m2_new = m2 + m2_b + delta * delta * (cnt * cnt_b / safe_new)
+    return (cnt_new, mean_new, m2_new)
+
+@tile_payload
+def finish_inv_std(m2: Tile[BM, 1, f32]) -> Tile[BM, 1, f32]:
+    return rsqrt(m2 / dim_scalar(K) + EPS)
+
+@tile_kernel
+def row_moments(X: Tensor[M, K, f32], Mean: Tensor[M, 1, f32], InvStd: Tensor[M, 1, f32],
+                BM: constexpr, BK: constexpr, EPS: constexpr[f32]):
+    def block(m: Coord):
+        cnt, mean, m2 = tile_reduce(
+            reduce_dim=K, step=BK,
+            init_val=(tile_full((BM, 1), 0.0, f32),
+                      tile_full((BM, 1), 0.0, f32),
+                      tile_full((BM, 1), 0.0, f32)),
+            step_fn=lambda cnt, mean, m2, k: welford_step(
+                cnt, mean, m2, X.slice((m, k), (BM, BK)), tile_coord(k, (1, BK))),
+            associative=True, commutative=True,
+        )
+        Mean.store((m, 0), mean)
+        InvStd.store((m, 0), finish_inv_std(m2))
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)

@@ -1,0 +1,190 @@
+name: Build Wheels (abi3 / cp315t)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target platform to build (all, linux-x86_64, win-amd64)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - linux-x86_64
+          - win-amd64
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-wheels:
+    name: Wheel (${{ matrix.abi_label }} / ${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.platform == 'linux-x86_64' && '[{"platform":"linux-x86_64","os":"ubuntu-latest","python":"3.12","py_api":"cp312","abi_label":"abi3"},{"platform":"linux-x86_64","os":"ubuntu-latest","python":"3.15t","py_api":"","abi_label":"cp315t"}]' || inputs.platform == 'win-amd64' && '[{"platform":"win-amd64","os":"windows-latest","python":"3.12","py_api":"cp312","abi_label":"abi3"},{"platform":"win-amd64","os":"windows-latest","python":"3.15t","py_api":"","abi_label":"cp315t"}]' || '[{"platform":"linux-x86_64","os":"ubuntu-latest","python":"3.12","py_api":"cp312","abi_label":"abi3"},{"platform":"linux-x86_64","os":"ubuntu-latest","python":"3.15t","py_api":"","abi_label":"cp315t"},{"platform":"win-amd64","os":"windows-latest","python":"3.12","py_api":"cp312","abi_label":"abi3"},{"platform":"win-amd64","os":"windows-latest","python":"3.15t","py_api":"","abi_label":"cp315t"}]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Pixi (xclang + cmake + ninja)
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          pixi-version: latest
+          cache: true
+
+      - name: Fetch Windows SDK for xclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pixi run xclang sdk fetch windows --accept-license
+
+      - name: Setup uv and Python (${{ matrix.python }})
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install and verify CPython (${{ matrix.python }})
+        shell: bash
+        run: |
+          uv python install ${{ matrix.python }}
+          PY=$(uv python find ${{ matrix.python }})
+          echo "PY_EXE=$PY" >> "$GITHUB_ENV"
+          if [ "${{ matrix.python }}" = "3.15t" ]; then
+            "$PY" -c "import sys; print(sys.version); assert not sys._is_gil_enabled(), 'Expected free-threaded 3.15t'"
+          else
+            "$PY" -c "import sys; print(sys.version)"
+          fi
+
+      - name: Cache prebuilt third_party/ttn
+        id: cache_ttn
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/ttn/bin
+            third_party/ttn/lib
+            third_party/ttn/share
+          key: ttn-${{ matrix.platform }}-${{ hashFiles('third_party/ttn_src/**') }}
+
+      - name: Build third_party/ttn from third_party/ttn_src
+        if: steps.cache_ttn.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          WORK_DIR="${RUNNER_TEMP//\\//}/ttn-work"
+          pixi run "$PY_EXE" third_party/ttn_src/scripts/build_ttn_ci.py \
+            --work-dir "$WORK_DIR" \
+            --install-dir third_party/ttn \
+            --python "$PY_EXE"
+          ls -la third_party/ttn/bin third_party/ttn/lib third_party/ttn/share 2>/dev/null || true
+
+      - name: Build wheel (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TOOLCHAIN="$(pwd)/.pixi/envs/default/opt/xclang/lib/cmake/xclang/toolchain.cmake"
+          export CMAKE_GENERATOR="Ninja"
+          export CMAKE_ARGS="-DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN}"
+          PY_API_ARGS=()
+          if [ -n "${{ matrix.py_api }}" ]; then
+            PY_API_ARGS+=(--config-setting="wheel.py-api=${{ matrix.py_api }}")
+          fi
+          pixi run uv build --wheel --python "$PY_EXE" "${PY_API_ARGS[@]}" --out-dir dist
+
+      - name: Build wheel (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $toolchain = (Join-Path (Get-Location) ".pixi/envs/default/opt/xclang/lib/cmake/xclang/toolchain.cmake") -replace '\\','/'
+          $env:CMAKE_GENERATOR = "Ninja"
+          $env:CMAKE_ARGS = "-DCMAKE_TOOLCHAIN_FILE=$toolchain -DXCLANG_TARGET=x86_64-pc-windows-msvc"
+          $pyApi = "${{ matrix.py_api }}"
+          if ($pyApi) {
+            pixi run uv build --wheel --python "$env:PY_EXE" --config-setting="wheel.py-api=$pyApi" --out-dir dist
+          } else {
+            pixi run uv build --wheel --python "$env:PY_EXE" --out-dir dist
+          }
+
+      - name: Smoke-test wheel installation (${{ matrix.abi_label }})
+        shell: bash
+        run: |
+          ls -lh dist/*.whl
+          uv venv --python "$PY_EXE" .wheel-test-venv
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            VPY=".wheel-test-venv/Scripts/python.exe"
+          else
+            VPY=".wheel-test-venv/bin/python"
+          fi
+          uv pip install --python "$VPY" dist/*.whl
+          EXPECT_FREE_THREADED="${{ matrix.python == '3.15t' }}" "$VPY" - <<'PY'
+          import importlib.metadata as md
+          import os
+          from pathlib import Path
+          import sys
+
+          import tilefusion as tf
+
+          if os.environ.get("EXPECT_FREE_THREADED") == "true":
+              assert not sys._is_gil_enabled(), "Expected free-threaded Python (GIL disabled)"
+
+          pkg_dir = Path(tf.__file__).resolve().parent
+          assert (pkg_dir / "_tilefusion.pyi").is_file(), f"Missing _tilefusion.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"Missing py.typed in {pkg_dir}"
+
+          nb_ver = md.version("nanobind-backend")
+          reqs = md.requires("tilefusion") or []
+          assert any("nanobind-backend" in r for r in reqs), f"nanobind-backend missing from requires: {reqs}"
+
+          a = tf.tensor([1.0, 2.0], dtype=tf.float32, device="cpu")
+          b = tf.tensor([3.0, 4.0], dtype=tf.float32, device="cpu")
+          c = a + b
+          assert c.tolist() == [4.0, 6.0], f"Unexpected CPU tensor result: {c.tolist()}"
+
+          print(f"Loaded tilefusion: {tf.__file__} (nanobind-backend={nb_ver}, cpu_sum={c.tolist()})")
+          PY
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilefusion-wheel-${{ matrix.abi_label }}-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-sdist:
+    name: Build Source Distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build --sdist --out-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tilefusion-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach wheels to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-wheels, build-sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

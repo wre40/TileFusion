@@ -1,0 +1,648 @@
+diff --git a/llvm/include/llvm/IR/CMakeLists.txt b/llvm/include/llvm/IR/CMakeLists.txt
+index 5a7676b96..c26ca6fde 100644
+--- a/llvm/include/llvm/IR/CMakeLists.txt
++++ b/llvm/include/llvm/IR/CMakeLists.txt
+@@ -5,7 +5,11 @@ set(LLVM_TARGET_DEFINITIONS RuntimeLibcalls.td)
+ tablegen(LLVM RuntimeLibcalls.inc -gen-runtime-libcalls)
+ 
+ set(LLVM_TARGET_DEFINITIONS Intrinsics.td)
+-tablegen(LLVM IntrinsicImpl.inc -gen-intrinsic-impl)
++set(LLVM_INTRINSIC_IMPL_EXTRA_ARGS "")
++if(LLVM_INTRINSIC_KEEP_TARGETS)
++  set(LLVM_INTRINSIC_IMPL_EXTRA_ARGS -intrinsic-keep-targets=${LLVM_INTRINSIC_KEEP_TARGETS})
++endif()
++tablegen(LLVM IntrinsicImpl.inc -gen-intrinsic-impl ${LLVM_INTRINSIC_IMPL_EXTRA_ARGS})
+ tablegen(LLVM IntrinsicEnums.inc -gen-intrinsic-enums)
+ tablegen(LLVM IntrinsicsAArch64.h -gen-intrinsic-enums -intrinsic-prefix=aarch64)
+ tablegen(LLVM IntrinsicsAMDGPU.h -gen-intrinsic-enums -intrinsic-prefix=amdgcn)
+diff --git a/llvm/lib/Analysis/TargetLibraryInfo.cpp b/llvm/lib/Analysis/TargetLibraryInfo.cpp
+index 763c04b9b..11bd245ad 100644
+--- a/llvm/lib/Analysis/TargetLibraryInfo.cpp
++++ b/llvm/lib/Analysis/TargetLibraryInfo.cpp
+@@ -893,7 +893,11 @@ static void initialize(TargetLibraryInfoImpl &TLI, const Triple &T,
+                        const llvm::StringTable &StandardNames,
+                        VectorLibrary VecLib) {
+   initializeBase(TLI, T);
++#ifdef LLVM_STRIP_GPU_ONLY
++  TLI.disableAllFunctions();
++#else
+   initializeLibCalls(TLI, T, StandardNames, VecLib);
++#endif
+ }
+ 
+ TargetLibraryInfoImpl::TargetLibraryInfoImpl(const Triple &T,
+@@ -1329,6 +1333,9 @@ const VecDesc VecFuncs_AMDLIBM[] = {
+ 
+ void TargetLibraryInfoImpl::addVectorizableFunctionsFromVecLib(
+     enum VectorLibrary VecLib, const llvm::Triple &TargetTriple) {
++#ifdef LLVM_STRIP_GPU_ONLY
++  return;
++#else
+   switch (VecLib) {
+   case VectorLibrary::Accelerate: {
+     addVectorizableFunctions(VecFuncs_Accelerate);
+@@ -1395,6 +1402,7 @@ void TargetLibraryInfoImpl::addVectorizableFunctionsFromVecLib(
+   case VectorLibrary::NoLibrary:
+     break;
+   }
++#endif
+ }
+ 
+ bool TargetLibraryInfoImpl::isFunctionVectorizable(StringRef funcName) const {
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index c3ac38508..adfbb4298 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -628,11 +628,13 @@ bool AsmPrinter::doInitialization(Module &M) {
+ 
+   if (MAI.doesSupportDebugInformation()) {
+     bool EmitCodeView = M.getCodeViewFlag();
++#ifndef LLVM_STRIP_GPU_ONLY
+     // On Windows targets, emit minimal CodeView compiler info even when debug
+     // info is disabled.
+     if ((Target.isOSWindows() || (Target.isUEFI() && EmitCodeView)) &&
+         M.getNamedMetadata("llvm.dbg.cu"))
+       Handlers.push_back(std::make_unique<CodeViewDebug>(this));
++#endif
+     if (!EmitCodeView || M.getDwarfVersion()) {
+       if (hasDebugInfo()) {
+         DD = createDwarfDebug();
+@@ -641,8 +643,10 @@ bool AsmPrinter::doInitialization(Module &M) {
+     }
+   }
+ 
++#ifndef LLVM_STRIP_GPU_ONLY
+   if (M.getNamedMetadata(PseudoProbeDescMetadataName))
+     PP = std::make_unique<PseudoProbeHandler>(this);
++#endif
+ 
+   switch (MAI.getExceptionHandlingType()) {
+   case ExceptionHandling::None:
+@@ -667,6 +671,7 @@ bool AsmPrinter::doInitialization(Module &M) {
+   }
+ 
+   EHStreamer *ES = nullptr;
++#ifndef LLVM_STRIP_GPU_ONLY
+   switch (MAI.getExceptionHandlingType()) {
+   case ExceptionHandling::None:
+     if (!usesCFIWithoutEH())
+@@ -704,6 +709,9 @@ bool AsmPrinter::doInitialization(Module &M) {
+   // All CFG modes required the tables emitted.
+   if (M.getControlFlowGuardMode() != ControlFlowGuardMode::Disabled)
+     Handlers.push_back(std::make_unique<WinCFGuard>(this));
++#else
++  (void)ES;
++#endif
+ 
+   for (auto &Handler : Handlers)
+     Handler->beginModule(&M);
+diff --git a/llvm/lib/CodeGen/CodeGenTargetMachineImpl.cpp b/llvm/lib/CodeGen/CodeGenTargetMachineImpl.cpp
+index b66e1027e..da79c291b 100644
+--- a/llvm/lib/CodeGen/CodeGenTargetMachineImpl.cpp
++++ b/llvm/lib/CodeGen/CodeGenTargetMachineImpl.cpp
+@@ -245,9 +245,11 @@ bool CodeGenTargetMachineImpl::addPassesToEmitFile(
+     if (addAsmPrinter(PM, Out, DwoOut, FileType, MMIWP->getMMI().getContext()))
+       return true;
+   } else {
++#ifndef LLVM_STRIP_GPU_ONLY
+     // MIR printing is redundant with -filetype=null.
+     if (FileType != CodeGenFileType::Null)
+       PM.add(createPrintMIRPass(Out));
++#endif
+   }
+ 
+   PM.add(createFreeMachineFunctionPass());
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 4996f5517..45ef5bb87 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -872,11 +872,13 @@ void TargetPassConfig::addIRPasses() {
+   addPass(&GCLoweringID);
+   addPass(&ShadowStackGCLoweringID);
+ 
++#ifndef LLVM_STRIP_GPU_ONLY
+   // For MachO, lower @llvm.global_dtors into @llvm.global_ctors with
+   // __cxa_atexit() calls to avoid emitting the deprecated __mod_term_func.
+   if (TM->getTargetTriple().isOSBinFormatMachO() &&
+       !DisableAtExitBasedGlobalDtorLowering)
+     addPass(createLowerGlobalDtorsLegacyPass());
++#endif
+ 
+   // Make sure that no unreachable blocks are instruction selected.
+   addPass(createUnreachableBlockEliminationPass());
+@@ -908,11 +910,13 @@ void TargetPassConfig::addIRPasses() {
+   if (getOptLevel() != CodeGenOptLevel::None && !DisableSelectOptimize)
+     addPass(createSelectOptimizePass());
+ 
++#ifndef LLVM_STRIP_GPU_ONLY
+   if (EnableGlobalMergeFunc)
+     addPass(createGlobalMergeFuncPass());
+ 
+   if (TM->getTargetTriple().isOSWindows())
+     addPass(createWindowsSecureHotPatchingPass());
++#endif
+ }
+ 
+ /// Turn exception handling constructs into something the code generators can
+@@ -1151,6 +1155,7 @@ void TargetPassConfig::addMachinePasses() {
+   // where it becomes safe again so stop debugifying here.
+   DebugifyIsSafe = false;
+ 
++#ifndef LLVM_STRIP_GPU_ONLY
+   // Add a FSDiscriminator pass right before RA, so that we could get
+   // more precise SampleFDO profile for RA.
+   if (EnableFSDiscriminator) {
+@@ -1162,6 +1167,7 @@ void TargetPassConfig::addMachinePasses() {
+                                          sampleprof::FSDiscriminatorPass::Pass1,
+                                          nullptr));
+   }
++#endif
+ 
+   // Run register allocation and passes that are tightly coupled with it,
+   // including phi elimination and scheduling.
+@@ -1241,6 +1247,7 @@ void TargetPassConfig::addMachinePasses() {
+   addPass(&LiveDebugValuesID);
+   addPass(&MachineSanitizerBinaryMetadataID);
+ 
++#ifndef LLVM_STRIP_GPU_ONLY
+   if (TM->Options.EnableMachineOutliner &&
+       getOptLevel() != CodeGenOptLevel::None &&
+       EnableMachineOutliner != RunOutliner::NeverOutline) {
+@@ -1309,6 +1316,7 @@ void TargetPassConfig::addMachinePasses() {
+     }
+     addPass(llvm::createBasicBlockSectionsPass());
+   }
++#endif
+ 
+   addPostBBSections();
+ 
+@@ -1571,6 +1579,7 @@ bool TargetPassConfig::addGCPasses() {
+ 
+ /// Add standard basic block placement passes.
+ void TargetPassConfig::addBlockPlacement() {
++#ifndef LLVM_STRIP_GPU_ONLY
+   if (EnableFSDiscriminator) {
+     addPass(createMIRAddFSDiscriminatorsPass(
+         sampleprof::FSDiscriminatorPass::Pass2));
+@@ -1580,6 +1589,7 @@ void TargetPassConfig::addBlockPlacement() {
+                                          sampleprof::FSDiscriminatorPass::Pass2,
+                                          nullptr));
+   }
++#endif
+   if (addPass(&MachineBlockPlacementID)) {
+     // Run a separate pass to collect block placement statistics.
+     if (EnableBlockPlacementStats)
+diff --git a/llvm/lib/IR/AutoUpgrade.cpp b/llvm/lib/IR/AutoUpgrade.cpp
+index f2a2ddbfc..8bc959f0d 100644
+--- a/llvm/lib/IR/AutoUpgrade.cpp
++++ b/llvm/lib/IR/AutoUpgrade.cpp
+@@ -1955,8 +1955,10 @@ static bool upgradeIntrinsicFunction1(Function *F, Function *&NewFn,
+     break;
+ 
+   case 'x':
++#ifndef LLVM_STRIP_GPU_ONLY
+     if (upgradeX86IntrinsicFunction(F, Name, NewFn))
+       return true;
++#endif
+   }
+ 
+   auto *ST = dyn_cast<StructType>(F->getReturnType());
+@@ -5217,6 +5219,7 @@ void llvm::UpgradeIntrinsicCall(CallBase *CI, Function *NewFn) {
+       Rep = nullptr;
+     } else if (IsNVVM) {
+       Rep = upgradeNVVMIntrinsicCall(Name, CI, F, Builder);
++#ifndef LLVM_STRIP_GPU_ONLY
+     } else if (IsX86) {
+       Rep = upgradeX86IntrinsicCall(Name, CI, F, Builder);
+     } else if (IsAArch64) {
+@@ -5225,6 +5228,7 @@ void llvm::UpgradeIntrinsicCall(CallBase *CI, Function *NewFn) {
+       Rep = upgradeARMIntrinsicCall(Name, CI, F, Builder);
+     } else if (IsAMDGCN) {
+       Rep = upgradeAMDGCNIntrinsicCall(Name, CI, F, Builder);
++#endif
+     } else if (IsDbg) {
+       upgradeDbgIntrinsicToDbgRecord(Name, CI);
+     } else if (IsOldSplice) {
+diff --git a/llvm/lib/MC/MCAsmBackend.cpp b/llvm/lib/MC/MCAsmBackend.cpp
+index d0856d25a..b6177659e 100644
+--- a/llvm/lib/MC/MCAsmBackend.cpp
++++ b/llvm/lib/MC/MCAsmBackend.cpp
+@@ -30,6 +30,9 @@ MCContext &MCAsmBackend::getContext() const { return Asm->getContext(); }
+ 
+ std::unique_ptr<MCObjectWriter>
+ MCAsmBackend::createObjectWriter(raw_pwrite_stream &OS) const {
++#ifdef LLVM_STRIP_GPU_ONLY
++  llvm_unreachable("binary object writers stripped in GPU-only build");
++#else
+   auto TW = createObjectTargetWriter();
+   bool IsLE = Endian == llvm::endianness::little;
+   switch (TW->getFormat()) {
+@@ -60,11 +63,15 @@ MCAsmBackend::createObjectWriter(raw_pwrite_stream &OS) const {
+   default:
+     llvm_unreachable("unexpected object format");
+   }
++#endif
+ }
+ 
+ std::unique_ptr<MCObjectWriter>
+ MCAsmBackend::createDwoObjectWriter(raw_pwrite_stream &OS,
+                                     raw_pwrite_stream &DwoOS) const {
++#ifdef LLVM_STRIP_GPU_ONLY
++  report_fatal_error("dwo object writers stripped in GPU-only build");
++#else
+   auto TW = createObjectTargetWriter();
+   switch (TW->getFormat()) {
+   case Triple::COFF:
+@@ -80,6 +87,7 @@ MCAsmBackend::createDwoObjectWriter(raw_pwrite_stream &OS,
+   default:
+     report_fatal_error("dwo only supported with COFF, ELF, and Wasm");
+   }
++#endif
+ }
+ 
+ std::optional<MCFixupKind> MCAsmBackend::getFixupKind(StringRef Name) const {
+diff --git a/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp b/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
+index 23086c422..b198450eb 100644
+--- a/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
++++ b/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
+@@ -43,6 +43,24 @@ static cl::opt<std::string>
+     IntrinsicPrefix("intrinsic-prefix",
+                     cl::desc("Generate intrinsics with this target prefix"),
+                     cl::value_desc("target prefix"), cl::cat(GenIntrinsicCat));
++static cl::opt<std::string> IntrinsicKeepTargets(
++    "intrinsic-keep-targets",
++    cl::desc("Comma-separated target prefixes to keep in IntrinsicImpl.inc "
++             "(empty keeps all)"),
++    cl::value_desc("targets"), cl::cat(GenIntrinsicCat));
++
++static bool isTargetKept(StringRef TargetPrefix) {
++  if (IntrinsicKeepTargets.empty() || TargetPrefix.empty())
++    return true;
++  StringRef Rest(IntrinsicKeepTargets);
++  while (!Rest.empty()) {
++    auto [Tok, Next] = Rest.split(',');
++    if (Tok == TargetPrefix)
++      return true;
++    Rest = Next;
++  }
++  return false;
++}
+ 
+ namespace {
+ class IntrinsicEmitter {
+@@ -270,7 +288,8 @@ struct IntrinsicTargetInfo {
+ static constexpr IntrinsicTargetInfo TargetInfos[] = {
+ )";
+   for (const auto [Name, Offset, Count] : Ints.getTargets())
+-    OS << formatv("  {{\"{}\", {}, {}},\n", Name, Offset, Count);
++    OS << formatv("  {{\"{}\", {}, {}},\n", Name, Offset,
++                  isTargetKept(Name) ? Count : 0);
+   OS << "};\n";
+ }
+ 
+@@ -303,7 +322,8 @@ void IntrinsicEmitter::EmitIntrinsicToNameTable(
+   StringToOffsetTable Table;
+   Table.GetOrAddStringOffset(NotIntrinsic);
+   for (const auto &Int : Ints)
+-    Table.GetOrAddStringOffset(Int.Name);
++    if (isTargetKept(Int.TargetPrefix))
++      Table.GetOrAddStringOffset(Int.Name);
+ 
+   IfDefEmitter IfDef(OS, "GET_INTRINSIC_NAME_TABLE");
+   OS << R"(// Intrinsic ID to name table.
+@@ -319,8 +339,13 @@ static constexpr unsigned IntrinsicNameOffsetTable[] = {
+ 
+   OS << formatv("  {}, // {}\n", Table.GetStringOffset(NotIntrinsic),
+                 NotIntrinsic);
++  unsigned NotIntrOff = *Table.GetStringOffset(NotIntrinsic);
+   for (const auto &Int : Ints)
+-    OS << formatv("  {}, // {}\n", Table.GetStringOffset(Int.Name), Int.Name);
++    OS << formatv("  {}, // {}\n",
++                  isTargetKept(Int.TargetPrefix)
++                      ? *Table.GetStringOffset(Int.Name)
++                      : NotIntrOff,
++                  Int.Name);
+ 
+   OS << "\n}; // IntrinsicNameOffsetTable\n";
+ }
+@@ -328,8 +353,10 @@ static constexpr unsigned IntrinsicNameOffsetTable[] = {
+ void IntrinsicEmitter::EmitIntrinsicToTargetFeaturesTable(
+     const CodeGenIntrinsicTable &Ints, raw_ostream &OS) {
+   StringToOffsetTable Table;
++  Table.GetOrAddStringOffset("");
+   for (const CodeGenIntrinsic &Int : Ints)
+-    Table.GetOrAddStringOffset(Int.TargetFeatures);
++    if (isTargetKept(Int.TargetPrefix))
++      Table.GetOrAddStringOffset(Int.TargetFeatures);
+ 
+   IfDefEmitter IfDef(OS, "GET_INTRINSIC_TARGET_FEATURES_TABLE");
+   OS << R"(// Intrinsic ID to required target features table.
+@@ -345,8 +372,10 @@ static constexpr unsigned IntrinsicTargetFeaturesOffsetTable[] = {
+ 
+   OS << "  0, // not_intrinsic\n";
+   for (const CodeGenIntrinsic &Int : Ints) {
+-    OS << formatv("  {}, // {}\n", *Table.GetStringOffset(Int.TargetFeatures),
+-                  Int.Name);
++    unsigned Off = isTargetKept(Int.TargetPrefix)
++                       ? *Table.GetStringOffset(Int.TargetFeatures)
++                       : 0;
++    OS << formatv("  {}, // {}\n", Off, Int.Name);
+   }
+ 
+   OS << "\n}; // IntrinsicTargetFeaturesOffsetTable\n";
+@@ -429,6 +458,10 @@ void IntrinsicEmitter::EmitGenerator(const CodeGenIntrinsicTable &Ints,
+ 
+   // Compute the unique argument type info.
+   for (const CodeGenIntrinsic &Int : Ints) {
++    if (!isTargetKept(Int.TargetPrefix)) {
++      FixedEncodings.push_back(0);
++      continue;
++    }
+     // Get the signature for the intrinsic.
+     TypeSigTy TypeSig = ComputeTypeSignature(Int);
+ 
+@@ -595,6 +628,8 @@ static AttributeSet getIntrinsicArgAttributeSet(LLVMContext &C, unsigned ID,
+   std::map<SmallVector<CodeGenIntrinsic::ArgAttribute, 0>, unsigned>
+       UniqArgAttributes;
+   for (const CodeGenIntrinsic &Int : Ints) {
++    if (!isTargetKept(Int.TargetPrefix))
++      continue;
+     for (auto &Attrs : Int.ArgumentAttributes) {
+       if (Attrs.empty())
+         continue;
+@@ -653,7 +688,7 @@ static AttributeSet getIntrinsicFnAttributeSet(LLVMContext &C, unsigned ID) {
+     default: llvm_unreachable("Invalid attribute set number");)";
+ 
+   for (const CodeGenIntrinsic &Int : Ints) {
+-    if (!hasFnAttributes(Int))
++    if (!isTargetKept(Int.TargetPrefix) || !hasFnAttributes(Int))
+       continue;
+     unsigned ID = UniqFnAttributes.size();
+     if (!UniqFnAttributes.try_emplace(&Int, ID).second)
+@@ -710,6 +745,8 @@ static AttributeSet getIntrinsicFnAttributeSet(LLVMContext &C, unsigned ID) {
+   std::map<const CodeGenIntrinsic *, unsigned, AttributeComparator>
+       UniqAttributes;
+   for (const CodeGenIntrinsic &Int : Ints) {
++    if (!isTargetKept(Int.TargetPrefix))
++      continue;
+     unsigned ID = UniqAttributes.size();
+     UniqAttributes.try_emplace(&Int, ID);
+   }
+@@ -733,6 +770,11 @@ static AttributeSet getIntrinsicFnAttributeSet(LLVMContext &C, unsigned ID) {
+   OS << formatv("\nstatic constexpr uint{}_t IntrinsicsToAttributesMap[] = {{",
+                 AttributesMapDataBitSize);
+   for (const CodeGenIntrinsic &Int : Ints) {
++    if (!isTargetKept(Int.TargetPrefix)) {
++      OS << formatv("\n    {} << {} | 0, // {} (stripped)", NoFunctionAttrsID,
++                    UniqAttributesBitSize, Int.Name);
++      continue;
++    }
+     uint32_t FnAttrIndex =
+         hasFnAttributes(Int) ? UniqFnAttributes[&Int] : NoFunctionAttrsID;
+     OS << formatv("\n    {} << {} | {}, // {}", FnAttrIndex,
+diff --git a/mlir/lib/Conversion/GPUCommon/CMakeLists.txt b/mlir/lib/Conversion/GPUCommon/CMakeLists.txt
+index 8bcde866e..a1a78a3bc 100644
+--- a/mlir/lib/Conversion/GPUCommon/CMakeLists.txt
++++ b/mlir/lib/Conversion/GPUCommon/CMakeLists.txt
+@@ -14,6 +14,35 @@ if ("AMDGPU" IN_LIST LLVM_TARGETS_TO_BUILD)
+   )
+ endif()
+ 
++if(MLIR_STRIP_GPU_ONLY)
++add_mlir_conversion_library(MLIRGPUToGPURuntimeTransforms
++  GPUOpsLowering.cpp
++  IndexIntrinsicsOpLowering.cpp
++
++  PARTIAL_SOURCES_INTENDED
++
++  DEPENDS
++  MLIRConversionPassIncGen
++  intrinsics_gen
++
++  LINK_COMPONENTS
++  Core
++  MC
++  ${AMDGPU_LIBS}
++  ${NVPTX_LIBS}
++
++  LINK_LIBS PUBLIC
++  MLIRArithToLLVM
++  MLIRControlFlowToLLVM
++  MLIRFuncToLLVM
++  MLIRGPUDialect
++  MLIRIR
++  MLIRLLVMCommonConversion
++  MLIRLLVMDialect
++  MLIRPass
++  MLIRSupport
++)
++else()
+ add_mlir_conversion_library(MLIRGPUToGPURuntimeTransforms
+   AttrToSPIRVConverter.cpp
+   GPUToLLVMConversion.cpp
+@@ -45,3 +74,4 @@ add_mlir_conversion_library(MLIRGPUToGPURuntimeTransforms
+   MLIRSupport
+   MLIRVectorToLLVM
+ )
++endif()
+diff --git a/mlir/lib/Conversion/GPUToNVVM/CMakeLists.txt b/mlir/lib/Conversion/GPUToNVVM/CMakeLists.txt
+index 06137bdb4..6bca16784 100644
+--- a/mlir/lib/Conversion/GPUToNVVM/CMakeLists.txt
++++ b/mlir/lib/Conversion/GPUToNVVM/CMakeLists.txt
+@@ -1,3 +1,25 @@
++if(MLIR_STRIP_GPU_ONLY)
++add_mlir_conversion_library(MLIRGPUToNVVMTransforms
++  LowerGpuOpsToNVVMOps.cpp
++
++  PARTIAL_SOURCES_INTENDED
++
++  DEPENDS
++  MLIRConversionPassIncGen
++
++  LINK_LIBS PUBLIC
++  MLIRArithToLLVM
++  MLIRFuncToLLVM
++  MLIRGPUDialect
++  MLIRGPUToGPURuntimeTransforms
++  MLIRLLVMCommonConversion
++  MLIRLLVMDialect
++  MLIRMathToNVVM
++  MLIRNVVMDialect
++  MLIRPass
++  MLIRTransformUtils
++  )
++else()
+ add_mlir_conversion_library(MLIRGPUToNVVMTransforms
+   LowerGpuOpsToNVVMOps.cpp
+   WmmaOpsToNvvm.cpp
+@@ -20,3 +42,4 @@ add_mlir_conversion_library(MLIRGPUToNVVMTransforms
+   MLIRPass
+   MLIRTransformUtils
+   )
++endif()
+diff --git a/mlir/lib/Conversion/GPUToNVVM/LowerGpuOpsToNVVMOps.cpp b/mlir/lib/Conversion/GPUToNVVM/LowerGpuOpsToNVVMOps.cpp
+index 80420c265..eac57772b 100644
+--- a/mlir/lib/Conversion/GPUToNVVM/LowerGpuOpsToNVVMOps.cpp
++++ b/mlir/lib/Conversion/GPUToNVVM/LowerGpuOpsToNVVMOps.cpp
+@@ -11,25 +11,35 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#ifndef MLIR_STRIP_GPU_ONLY
+ #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
+ #include "mlir/Conversion/ConvertToLLVM/ToLLVMPass.h"
+ #include "mlir/Conversion/GPUCommon/GPUCommonPass.h"
++#endif
+ #include "mlir/Conversion/GPUToNVVM/GPUToNVVM.h"
+ #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
+ #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
+ #include "mlir/Conversion/LLVMCommon/LoweringOptions.h"
+ #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
+ #include "mlir/Conversion/MathToNVVM/MathToNVVM.h"
++#ifndef MLIR_STRIP_GPU_ONLY
+ #include "mlir/Conversion/NVGPUToNVVM/NVGPUToNVVM.h"
++#else
++static constexpr int32_t kWarpSize = 32;
++#endif
+ #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/Dialect/GPU/IR/GPUDialect.h"
++#ifndef MLIR_STRIP_GPU_ONLY
+ #include "mlir/Dialect/GPU/Transforms/Passes.h"
++#endif
+ #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+ #include "mlir/Dialect/Math/IR/Math.h"
+ #include "mlir/Dialect/MemRef/IR/MemRef.h"
++#ifndef MLIR_STRIP_GPU_ONLY
+ #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
+ #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
++#endif
+ #include "mlir/IR/SymbolTable.h"
+ #include "mlir/Interfaces/FunctionInterfaces.h"
+ #include "mlir/Transforms/DialectConversion.h"
+@@ -40,10 +50,12 @@
+ #include "../GPUCommon/OpToFuncCallLowering.h"
+ #include <optional>
+ 
++#ifndef MLIR_STRIP_GPU_ONLY
+ namespace mlir {
+ #define GEN_PASS_DEF_CONVERTGPUOPSTONVVMOPS
+ #include "mlir/Conversion/Passes.h.inc"
+ } // namespace mlir
++#endif
+ 
+ using namespace mlir;
+ 
+@@ -494,6 +506,7 @@ struct GPUInitializeNamedBarrierOpToNVVMLowering final
+   }
+ };
+ 
++#ifndef MLIR_STRIP_GPU_ONLY
+ /// A pass that replaces all occurrences of GPU device operations with their
+ /// corresponding NVVM equivalent.
+ ///
+@@ -587,9 +600,11 @@ struct LowerGpuOpsToNVVMOpsPass final
+       signalPassFailure();
+   }
+ };
++#endif
+ 
+ } // namespace
+ 
++#ifndef MLIR_STRIP_GPU_ONLY
+ void mlir::configureGpuToNVVMConversionLegality(ConversionTarget &target) {
+   target.addIllegalOp<func::FuncOp>();
+   target.addIllegalOp<cf::AssertOp>();
+@@ -619,6 +634,7 @@ void mlir::configureGpuToNVVMTypeConverter(LLVMTypeConverter &converter) {
+     return convertMMAToLLVMType(type);
+   });
+ }
++#endif
+ 
+ void mlir::populateGpuSubgroupReduceOpLoweringPattern(
+     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+@@ -696,6 +712,7 @@ void mlir::populateGpuToNVVMConversionPatterns(
+ // NVVMTargetAttr convert to LLVM attr interface
+ //===----------------------------------------------------------------------===//
+ 
++#ifndef MLIR_STRIP_GPU_ONLY
+ namespace {
+ struct NVVMTargetConvertToLLVMAttrInterface
+     : public ConvertToLLVMAttrInterface::ExternalModel<
+@@ -722,3 +739,4 @@ void mlir::NVVM::registerConvertGpuToNVVMInterface(DialectRegistry &registry) {
+     NVVMTargetAttr::attachInterface<NVVMTargetConvertToLLVMAttrInterface>(*ctx);
+   });
+ }
++#endif
+diff --git a/mlir/lib/Conversion/SCFToControlFlow/CMakeLists.txt b/mlir/lib/Conversion/SCFToControlFlow/CMakeLists.txt
+index 9c635ad7e..caaf4be6c 100644
+--- a/mlir/lib/Conversion/SCFToControlFlow/CMakeLists.txt
++++ b/mlir/lib/Conversion/SCFToControlFlow/CMakeLists.txt
+@@ -12,6 +12,9 @@ add_mlir_conversion_library(MLIRSCFToControlFlow
+   MLIRControlFlowDialect
+   MLIRLLVMDialect
+   MLIRSCFDialect
+-  MLIRSCFTransforms
+   MLIRTransforms
+   )
++if(NOT MLIR_STRIP_GPU_ONLY)
++  target_link_libraries(obj.MLIRSCFToControlFlow PRIVATE MLIRSCFTransforms)
++  target_link_libraries(MLIRSCFToControlFlow PUBLIC MLIRSCFTransforms)
++endif()
+diff --git a/mlir/lib/Conversion/SCFToControlFlow/SCFToControlFlow.cpp b/mlir/lib/Conversion/SCFToControlFlow/SCFToControlFlow.cpp
+index 2972d79c4..716e19691 100644
+--- a/mlir/lib/Conversion/SCFToControlFlow/SCFToControlFlow.cpp
++++ b/mlir/lib/Conversion/SCFToControlFlow/SCFToControlFlow.cpp
+@@ -17,7 +17,9 @@
+ #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+ #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+ #include "mlir/Dialect/SCF/IR/SCF.h"
++#ifndef MLIR_STRIP_GPU_ONLY
+ #include "mlir/Dialect/SCF/Transforms/Transforms.h"
++#endif
+ #include "mlir/IR/Builders.h"
+ #include "mlir/IR/MLIRContext.h"
+ #include "mlir/IR/PatternMatch.h"
+@@ -716,7 +718,11 @@ IndexSwitchLowering::matchAndRewrite(IndexSwitchOp op,
+ 
+ LogicalResult ForallLowering::matchAndRewrite(ForallOp forallOp,
+                                               PatternRewriter &rewriter) const {
++#ifdef MLIR_STRIP_GPU_ONLY
++  return failure();
++#else
+   return scf::forallToParallelLoop(rewriter, forallOp);
++#endif
+ }
+ 
+ void mlir::populateSCFToControlFlowConversionPatterns(
+diff --git a/mlir/lib/Dialect/SCF/Transforms/CMakeLists.txt b/mlir/lib/Dialect/SCF/Transforms/CMakeLists.txt
+index fb9aa4018..9f5b5a7da 100644
+--- a/mlir/lib/Dialect/SCF/Transforms/CMakeLists.txt
++++ b/mlir/lib/Dialect/SCF/Transforms/CMakeLists.txt
+@@ -1,3 +1,21 @@
++if(MLIR_STRIP_GPU_ONLY)
++add_mlir_dialect_library(MLIRSCFTransforms
++  StructuralTypeConversions.cpp
++
++  PARTIAL_SOURCES_INTENDED
++
++  ADDITIONAL_HEADER_DIRS
++  ${MLIR_MAIN_INCLUDE_DIR}/mlir/Dialect/SCF
++
++  LINK_LIBS PUBLIC
++  MLIRIR
++  MLIRSCFDialect
++  MLIRSCFUtils
++  MLIRSupport
++  MLIRTransforms
++  MLIRTransformUtils
++)
++else()
+ add_mlir_dialect_library(MLIRSCFTransforms
+   BufferDeallocationOpInterfaceImpl.cpp
+   BufferizableOpInterfaceImpl.cpp
+@@ -44,3 +62,4 @@ add_mlir_dialect_library(MLIRSCFTransforms
+   MLIRTransforms
+   MLIRTransformUtils
+ )
++endif()

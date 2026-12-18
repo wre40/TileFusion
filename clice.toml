@@ -1,0 +1,40 @@
+#:schema https://docs.clice.io/clice-config.schema.json
+poll_seconds = 30
+default_configuration = "windows-xclang"
+
+# First matching rule that sets a field wins. Keep exceptions first.
+[[rules]]
+patterns = ["build/**", ".venv/**", ".pixi/**", ".clice/**", "dist/**", "tools/**"]
+background_index = false
+lint = false
+format = false
+
+[[rules]]
+patterns = ["third_party/**"]
+skip_function_body = true
+background_index = false
+lint = false
+format = false
+
+[[rules]]
+configuration = "windows-xclang"
+compile_commands = [
+  "build/windows-xclang/compile_commands.json",
+  "build/windows-xclang-python/compile_commands.json",
+]
+background_index = true
+
+[[rules]]
+configuration = "windows-xclang-python"
+compile_commands = ["build/windows-xclang-python/compile_commands.json"]
+background_index = true
+
+[[rules]]
+configuration = "windows-xclang-debug"
+compile_commands = ["build/windows-xclang-debug/compile_commands.json"]
+background_index = true
+
+[[rules]]
+configuration = "linux-xclang"
+compile_commands = ["build/linux-xclang/compile_commands.json"]
+background_index = true

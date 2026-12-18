@@ -1,0 +1,14 @@
+@tile_payload
+def normalize(x: Tile[BM, BN, f32], w: Tile[1, BN, f32], b: Tile[1, BN, f32]) -> Tile[BM, BN, f32]:
+    z = x - tile_row_sum(x) / dim_scalar(N)
+    variance = tile_row_sum(z * z) / dim_scalar(N)
+    return z * rsqrt(variance + EPS) * w + b
+
+@tile_kernel
+def layernorm(X: Tensor[M, N, f32], W: Tensor[1, N, f32], B: Tensor[1, N, f32],
+             Y: Tensor[M, N, f32], BM: constexpr, BN: constexpr, EPS: constexpr[f32]):
+    def block(m: Coord):
+        x = X.slice((m, 0), (BM, BN))
+        w = W.slice((0, 0), (1, BN))
+        Y.store((m, 0), normalize(x, w, B.slice((0, 0), (1, BN))))
+    tile_map(grid_shape=(M,), tile_shape=(BM,), fn=block)
