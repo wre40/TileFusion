@@ -1,0 +1,21 @@
+[build-system]
+requires = ["nanobind>=2.5"]
+build-backend = "_build_backend"
+backend-path = ["python"]
+
+[project]
+name = "tileir"
+version = "0.2.0"
+description = "Layered C++23 Module TileIR Compiler & Autograd/AMP Runtime"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = [
+    "nanobind>=2.5",
+]
+
+[tool.uv]
+managed = true

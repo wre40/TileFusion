@@ -1,0 +1,67 @@
+# Build outputs
+build/
+build-cmake/
+build_*/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.dll.a
+*.exp
+*.ilk
+*.pdb
+*.exe
+*.pcm
+*.bmi
+*.ifc
+*.bc
+
+# Generated compilation database & LSP / IDE caches
+compile_commands.json
+.clice/
+.cache/
+.clangd/
+.vscode/
+.idea/
+.vs/
+*.swp
+*.swo
+*~
+
+# Local toolchains & virtual environments
+.venv/
+.pixi/
+
+# Auto-fetched & leftover third-party binaries
+third_party/asmjit/
+third_party/ttn/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+*.pyd
+python/tileir/_core*
+
+# Secrets, logs, and local temp files
+.env
+.env.*
+*.pem
+*.key
+*.log
+*.tmp
+*.bak
+*.orig
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini

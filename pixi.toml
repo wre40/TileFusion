@@ -1,0 +1,35 @@
+[workspace]
+name = "tileir"
+channels = ["conda-forge", "https://conda.clice.io"]
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64", "win-arm64"]
+
+[dependencies]
+xclang = "*"
+cmake = ">=4.5"
+ninja = "*"
+
+[tasks]
+build = "python3 $PIXI_PROJECT_ROOT/scripts/build.py"
+cross-win64 = "python3 $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-w64-mingw32"
+cross-win-arm64 = "python3 $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-w64-mingw32"
+cross-linux-arm64 = "python3 $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-unknown-linux-gnu"
+cross-linux-musl = "python3 $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-unknown-linux-musl"
+cmake-configure = "cmake -S $PIXI_PROJECT_ROOT -B $PIXI_PROJECT_ROOT/build-cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++"
+cmake-build = { cmd = "cmake --build $PIXI_PROJECT_ROOT/build-cmake", depends-on = ["cmake-configure"] }
+cmake-test = { cmd = "ctest --test-dir $PIXI_PROJECT_ROOT/build-cmake --output-on-failure", depends-on = ["cmake-build"] }
+
+[target.win-64.tasks]
+build = "python $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-w64-mingw32"
+build-msvc = "python $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-pc-windows-msvc"
+cross-win64 = "python $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-w64-mingw32"
+cross-win-arm64 = "python $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-w64-mingw32"
+cross-linux-arm64 = "python $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-unknown-linux-gnu"
+cross-linux-musl = "python $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-unknown-linux-musl"
+
+[target.win-arm64.tasks]
+build = "python $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-w64-mingw32"
+build-msvc = "python $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-pc-windows-msvc"
+cross-win64 = "python $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-w64-mingw32"
+cross-win-arm64 = "python $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-w64-mingw32"
+cross-linux-arm64 = "python $PIXI_PROJECT_ROOT/scripts/build.py --target aarch64-unknown-linux-gnu"
+cross-linux-musl = "python $PIXI_PROJECT_ROOT/scripts/build.py --target x86_64-unknown-linux-musl"

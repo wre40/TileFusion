@@ -1,0 +1,2 @@
+[[rules]]
+compile_commands = ["build/x86_64-pc-windows-msvc"] # 改成你的实际目录，也可填绝对路径
